@@ -130,7 +130,12 @@ func handlerMain(config *schema.Configuration, providers middlewares.Providers) 
 	if config.AuthenticationBackend.WeChatStorage != nil && config.WeChat == nil {
 		return nil, errors.New("wechat_storage authentication requires wechat configuration")
 	}
-	if config.WeChat != nil {
+	bridgeMode := config.WeChat != nil && (config.WeChat.BridgeURL != "" || config.WeChat.BridgeKey != "")
+	if bridgeMode {
+		if wechatHandlers, err = handlers.NewWeChatBridgeHandlers(config.WeChat, providers.UserProvider, providers.StorageProvider); err != nil {
+			return nil, err
+		}
+	} else if config.WeChat != nil {
 		wechatHandlers = handlers.NewWeChatHandlers(config.WeChat.AppID, config.WeChat.AppSecret, config.WeChat.QREnvVersion, providers.UserProvider, providers.StorageProvider)
 		if wechatHandlers == nil {
 			return nil, errors.New("wechat requires a valid app_id, app_secret, qr_env_version, and wechat_storage authentication backend")
@@ -278,23 +283,25 @@ func handlerMain(config *schema.Configuration, providers middlewares.Providers) 
 
 	if wechatHandlers != nil {
 		wechatLimit := middlewares.NewRateLimiter(middlewares.WithRateLimitConfig(config.Server.Endpoints.RateLimits.OpenIDConnectToken), middlewares.WithRateLimitCollector(providers.GarbageCollector)).Middleware()
-		r.POST("/api/wechat/login", middlewareAPI(wechatLimit(wechatHandlers.Login)))
-		r.GET("/api/wechat/user", middlewareAPI(wechatHandlers.User))
-		r.GET("/api/wechat/profile", middlewareAPI(wechatHandlers.Profile))
 		r.GET("/api/wechat/authentication-history", middlewareAPI(wechatHandlers.AuthenticationHistory))
-		r.POST("/api/wechat/profile", middlewareAPI(wechatHandlers.UpdateProfile))
-		r.POST("/api/wechat/logout", middlewareAPI(wechatHandlers.Logout))
-		r.GET("/api/wechat/admin/groups", middlewareAPI(wechatHandlers.Groups))
-		r.POST("/api/wechat/admin/groups", middlewareAPI(wechatLimit(wechatHandlers.ChangeGroups)))
 		r.GET("/api/wechat/admin/acl", middlewareAPI(wechatHandlers.ACL))
 		r.POST("/api/qr-login/start", middlewareAPI(wechatLimit(wechatHandlers.Start)))
-		r.POST("/api/qr-login/scan", middlewareAPI(wechatLimit(wechatHandlers.Scan)))
 		r.GET("/api/qr-login/image", middlewareAPI(wechatHandlers.Image))
 		r.GET("/api/qr-login/status", middlewareAPI(wechatHandlers.Status))
 		r.POST("/api/qr-login/consume", middlewareAPI(wechatLimit(wechatHandlers.Consume)))
-		r.GET("/api/qr-login/challenge", middlewareAPI(wechatHandlers.Challenge))
-		r.POST("/api/qr-login/complete", middlewareAPI(wechatLimit(wechatHandlers.Complete)))
-		r.POST("/api/qr-login/reject", middlewareAPI(wechatLimit(wechatHandlers.Reject)))
+		if !bridgeMode {
+			r.POST("/api/wechat/login", middlewareAPI(wechatLimit(wechatHandlers.Login)))
+			r.GET("/api/wechat/user", middlewareAPI(wechatHandlers.User))
+			r.GET("/api/wechat/profile", middlewareAPI(wechatHandlers.Profile))
+			r.POST("/api/wechat/profile", middlewareAPI(wechatHandlers.UpdateProfile))
+			r.POST("/api/wechat/logout", middlewareAPI(wechatHandlers.Logout))
+			r.GET("/api/wechat/admin/groups", middlewareAPI(wechatHandlers.Groups))
+			r.POST("/api/wechat/admin/groups", middlewareAPI(wechatLimit(wechatHandlers.ChangeGroups)))
+			r.POST("/api/qr-login/scan", middlewareAPI(wechatLimit(wechatHandlers.Scan)))
+			r.GET("/api/qr-login/challenge", middlewareAPI(wechatHandlers.Challenge))
+			r.POST("/api/qr-login/complete", middlewareAPI(wechatLimit(wechatHandlers.Complete)))
+			r.POST("/api/qr-login/reject", middlewareAPI(wechatLimit(wechatHandlers.Reject)))
+		}
 	}
 
 	delayerPassword := middlewares.NewTimingAttackDelay(10, time.Second).SetRecord(true)

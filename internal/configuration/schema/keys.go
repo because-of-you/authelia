@@ -554,5 +554,7 @@ var Keys = []string{
 	"wechat.app_id",
 	"wechat.app_secret",
 	"wechat.auto_register",
+	"wechat.bridge_key",
+	"wechat.bridge_url",
 	"wechat.qr_env_version",
 }

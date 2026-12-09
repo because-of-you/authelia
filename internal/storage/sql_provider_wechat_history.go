@@ -14,10 +14,19 @@ import (
 
 // AuthenticationHistory exposes a page of the verified account's attempts in insertion order.
 func (s *wechatSQLStore) AuthenticationHistory(ctx context.Context, session wechat.MiniSession, before int64) (wechat.AuthenticationPage, error) {
+	query := `SELECT l.id, l.time, l.successful, l.banned, l.auth_type, l.remote_ip, COALESCE(l.request_uri, ''), l.request_method FROM authentication_logs l WHERE l.username = ? AND EXISTS (SELECT 1 FROM wechat_users u JOIN wechat_identities i ON i.user_id = u.id WHERE u.username = l.username AND i.appid = ? AND i.openid = ?)`
+	return s.authenticationHistory(ctx, query, []any{session.Username, session.AppID, session.OpenID}, before)
+}
+
+// AuthenticationHistoryByUsername serves an account already verified by the bridge.
+func (s *wechatSQLStore) AuthenticationHistoryByUsername(ctx context.Context, username string, before int64) (wechat.AuthenticationPage, error) {
+	const query = `SELECT l.id, l.time, l.successful, l.banned, l.auth_type, l.remote_ip, COALESCE(l.request_uri, ''), l.request_method FROM authentication_logs l WHERE l.username = ?`
+	return s.authenticationHistory(ctx, query, []any{username}, before)
+}
+
+func (s *wechatSQLStore) authenticationHistory(ctx context.Context, query string, args []any, before int64) (wechat.AuthenticationPage, error) {
 	conn := s.conn(ctx)
 	page := wechat.AuthenticationPage{Records: []wechat.AuthenticationRecord{}}
-	query := `SELECT l.id, l.time, l.successful, l.banned, l.auth_type, l.remote_ip, COALESCE(l.request_uri, ''), l.request_method FROM authentication_logs l WHERE l.username = ? AND EXISTS (SELECT 1 FROM wechat_users u JOIN wechat_identities i ON i.user_id = u.id WHERE u.username = l.username AND i.appid = ? AND i.openid = ?)`
-	args := []any{session.Username, session.AppID, session.OpenID}
 	if before > 0 {
 		query += ` AND l.id < ?`
 		args = append(args, before)

@@ -23,6 +23,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/authelia/authelia/v4/internal/authentication"
+	"github.com/authelia/authelia/v4/internal/configuration/schema"
 	"github.com/authelia/authelia/v4/internal/middlewares"
 	"github.com/authelia/authelia/v4/internal/regulation"
 	"github.com/authelia/authelia/v4/internal/wechat"
@@ -124,6 +125,10 @@ func WeChatEnabled(ctx *middlewares.AutheliaCtx) bool {
 		return false
 	}
 	cfg := ctx.Configuration.WeChat
+	if cfg.BridgeURL != "" || cfg.BridgeKey != "" {
+		_, ok := ctx.Providers.UserProvider.(wechatUserProvider)
+		return cfg.AppID != "" && ok && wechatStore(ctx.Providers.StorageProvider) != nil
+	}
 	client := wechat.NewClient(cfg.AppID, cfg.AppSecret, cfg.QREnvVersion)
 	_, ok := ctx.Providers.UserProvider.(wechatUserProvider)
 	return client.Valid() && ok && wechatStore(ctx.Providers.StorageProvider) != nil
@@ -138,6 +143,8 @@ func wechatStore(storageProvider any) wechat.Storage {
 
 // WeChatHandlers owns the client and persistent store for WeChat authentication.
 type WeChatHandlers struct {
+	bridge   *wechat.Bridge
+	appID    string
 	client   *wechat.Client
 	store    wechat.Storage
 	provider wechatUserProvider
@@ -151,7 +158,21 @@ func NewWeChatHandlers(appID, appSecret, env string, provider authentication.Use
 	if !ok || !client.Valid() || store == nil {
 		return nil
 	}
-	return &WeChatHandlers{client: client, store: store, provider: p}
+	return &WeChatHandlers{appID: appID, client: client, store: store, provider: p}
+}
+
+// NewWeChatBridgeHandlers initializes the Rust-backed WeChat flow.
+func NewWeChatBridgeHandlers(config *schema.WeChat, provider authentication.UserProvider, storageProvider any) (*WeChatHandlers, error) {
+	bridge, err := wechat.NewBridge(config.BridgeURL, config.BridgeKey)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := provider.(wechatUserProvider)
+	store := wechatStore(storageProvider)
+	if !ok || store == nil || config.AppID == "" {
+		return nil, errors.New("wechat bridge requires app_id and the wechat_storage authentication backend")
+	}
+	return &WeChatHandlers{bridge: bridge, appID: config.AppID, store: store, provider: p}, nil
 }
 
 func wechatError(ctx *middlewares.AutheliaCtx, status int, message string) {
@@ -216,6 +237,9 @@ func (h *WeChatHandlers) authenticated(ctx *middlewares.AutheliaCtx) (*wechatAut
 	if token == "" {
 		wechatError(ctx, fasthttp.StatusUnauthorized, "请先登录")
 		return nil, false
+	}
+	if h.bridge != nil {
+		return h.bridgeSession(ctx, token)
 	}
 	stored, err := h.store.Session(ctx, token, time.Now())
 	if err != nil {
@@ -398,17 +422,11 @@ func (h *WeChatHandlers) Start(ctx *middlewares.AutheliaCtx) {
 			return
 		}
 	}
-	transaction, err := wechatRandom(16)
-	if err != nil {
-		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
-		return
-	}
-	image, err := h.client.QRCode(ctx, transaction)
+	transaction, image, expires, err := h.createWeChatCode(ctx, target.Hostname(), userSession.WeChatBrowserBinding)
 	if err != nil {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "无法生成微信小程序码")
 		return
 	}
-	expires := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
 	challenge := wechat.Challenge{TargetURL: body.TargetURL, TargetDomain: target.Hostname(), RequestMethod: body.RequestMethod, FlowID: body.FlowID, Flow: body.Flow, Subflow: body.Subflow, UserCode: body.UserCode, ExpiresAt: expires}
 	if err = h.store.CreateChallenge(ctx, transaction, userSession.WeChatBrowserBinding, challenge, image); err != nil {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
@@ -560,6 +578,13 @@ func (h *WeChatHandlers) Status(ctx *middlewares.AutheliaCtx) {
 		}
 		return
 	}
+	if h.bridge != nil {
+		c.Status, err = h.bridge.Status(ctx, transaction, userSession.WeChatBrowserBinding)
+		if err != nil {
+			wechatBrowserChallengeError(ctx, err)
+			return
+		}
+	}
 	if (c.Status == "pending" || c.Status == "scanned" || c.Status == "approved") && !c.ExpiresAt.After(time.Now()) {
 		c.Status = "expired"
 	}
@@ -638,32 +663,39 @@ func (h *WeChatHandlers) Consume(ctx *middlewares.AutheliaCtx) {
 		}
 		return
 	}
-	if c.Status != "approved" || !c.ExpiresAt.After(time.Now()) {
-		wechatError(ctx, fasthttp.StatusConflict, "授权请求已失效")
-		return
-	}
-	if c.AppID != h.client.AppID || c.OpenID == "" || c.Username == "" {
-		wechatError(ctx, fasthttp.StatusUnauthorized, "账户不可用")
-		return
-	}
-	details, err := h.provider.ResolveWeChatUser(c.AppID, c.OpenID)
-	if err != nil || details == nil || details.Username == "" || details.Username != c.Username {
-		if ctx.Providers.Regulator != nil {
-			doMarkAuthenticationAttempt(ctx, false, regulation.NewBan(regulation.BanTypeUnknown, "", nil), regulation.AuthType1FA, err)
+	var details *authentication.UserDetails
+	if h.bridge != nil {
+		if details = h.consumeBridgeChallenge(ctx, body.Transaction, userSession.WeChatBrowserBinding, &c); details == nil {
+			return
 		}
-		wechatError(ctx, fasthttp.StatusUnauthorized, "账户不可用")
-		return
-	}
-	if !wechatCheckBan(ctx, details.Username) {
-		return
-	}
-	if err = h.store.Consume(ctx, body.Transaction, userSession.WeChatBrowserBinding, time.Now()); err != nil {
-		if errors.Is(err, wechat.ErrNotFound) {
+	} else {
+		if c.Status != "approved" || !c.ExpiresAt.After(time.Now()) {
 			wechatError(ctx, fasthttp.StatusConflict, "授权请求已失效")
-		} else {
-			wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
+			return
 		}
-		return
+		if c.AppID != h.client.AppID || c.OpenID == "" || c.Username == "" {
+			wechatError(ctx, fasthttp.StatusUnauthorized, "账户不可用")
+			return
+		}
+		details, err = h.provider.ResolveWeChatUser(c.AppID, c.OpenID)
+		if err != nil || details == nil || details.Username == "" || details.Username != c.Username {
+			if ctx.Providers.Regulator != nil {
+				doMarkAuthenticationAttempt(ctx, false, regulation.NewBan(regulation.BanTypeUnknown, "", nil), regulation.AuthType1FA, err)
+			}
+			wechatError(ctx, fasthttp.StatusUnauthorized, "账户不可用")
+			return
+		}
+		if !wechatCheckBan(ctx, details.Username) {
+			return
+		}
+		if err = h.store.Consume(ctx, body.Transaction, userSession.WeChatBrowserBinding, time.Now()); err != nil {
+			if errors.Is(err, wechat.ErrNotFound) {
+				wechatError(ctx, fasthttp.StatusConflict, "授权请求已失效")
+			} else {
+				wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
+			}
+			return
+		}
 	}
 	userSession = provider.NewDefaultUserSession()
 	if err = provider.SaveSession(ctx.RequestCtx, userSession); err != nil {

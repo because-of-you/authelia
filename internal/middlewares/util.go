@@ -27,6 +27,7 @@ import (
 	"github.com/authelia/authelia/v4/internal/templates"
 	"github.com/authelia/authelia/v4/internal/totp"
 	"github.com/authelia/authelia/v4/internal/webauthn"
+	"github.com/authelia/authelia/v4/internal/wechat"
 )
 
 // SetContentTypeApplicationJSON sets the Content-Type header to `application/json; charset=utf-8`.
@@ -101,6 +102,13 @@ func NewAuthenticationProvider(config *schema.Configuration, caCertPool *x509.Ce
 	case config.AuthenticationBackend.LDAP != nil:
 		return authentication.NewLDAPUserProvider(config.AuthenticationBackend, caCertPool)
 	case config.AuthenticationBackend.WeChatStorage != nil && config.AuthenticationBackend.WeChatStorage.Enabled:
+		if config.WeChat != nil && (config.WeChat.BridgeURL != "" || config.WeChat.BridgeKey != "") {
+			directory, err := wechat.NewBridge(config.WeChat.BridgeURL, config.WeChat.BridgeKey)
+			if err != nil {
+				return nil
+			}
+			return authentication.NewWeChatStorageUserProvider(directory)
+		}
 		if len(stores) == 0 {
 			return nil
 		}
