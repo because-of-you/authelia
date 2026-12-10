@@ -13,16 +13,16 @@ const mocks = vi.hoisted(() => ({
     createErrorNotification: vi.fn(),
     navigate: vi.fn(),
     postMessage: vi.fn(),
-    queryParams: {} as Record<string, null | string>,
-    userCode: null as null | string,
+    queryParams: {} as Record<string, string | undefined>,
+    userCode: undefined as string | undefined,
 }));
 
 vi.mock("react-i18next", () => ({
     useTranslation: () => ({ t: (key: string) => key }),
 }));
 
-vi.mock("react-router", async () => {
-    const actual = await vi.importActual("react-router");
+vi.mock("@tanstack/react-router", async () => {
+    const actual = await vi.importActual("@tanstack/react-router");
     return { ...actual, useNavigate: () => mocks.navigate };
 });
 
@@ -40,7 +40,7 @@ vi.mock("broadcast-channel", () => {
 });
 
 vi.mock("@hooks/QueryParam", () => ({
-    useQueryParam: (name: string) => mocks.queryParams[name] ?? null,
+    useQueryParam: (name: string) => mocks.queryParams[name],
 }));
 
 vi.mock("@hooks/Flow", () => ({
@@ -58,7 +58,11 @@ vi.mock("@contexts/NotificationsContext", () => ({
 }));
 
 vi.mock("@layouts/LoginLayout", () => ({
-    default: (props: any) => <div data-testid="login-layout">{props.children}</div>,
+    default: (props: any) => (
+        <div data-testid="login-layout" data-title={props.title}>
+            {props.children}
+        </div>
+    ),
 }));
 
 vi.mock("@services/CapsLock", () => ({
@@ -98,10 +102,25 @@ vi.mock("@views/LoginPortal/FirstFactor/WeChatForm", () => ({
     ),
 }));
 
+vi.mock("@views/LoginPortal/FirstFactor/ExternalIdentityForm", () => ({
+    default: (props: any) => (
+        <div data-testid="external-identity-form" data-disabled={String(props.disabled)}>
+            <button data-testid="external-identity-start" onClick={() => props.onLoadingChange(true)} />
+            <button data-testid="external-identity-stop" onClick={() => props.onLoadingChange(false)} />
+        </div>
+    ),
+}));
+
+vi.mock("@views/LoginPortal/FirstFactor/ExternalIdentityLinkNotice", () => ({
+    default: (props: any) => <div data-testid="external-identity-link-notice" data-provider={props.provider} />,
+}));
+
 const postFirstFactorMock = vi.mocked(postFirstFactor);
 
 const defaultProps = {
     disabled: false,
+    externalIdentityLink: undefined as string | undefined,
+    externalIdentityLogin: false,
     onAuthenticationStart: vi.fn(),
     onAuthenticationStop: vi.fn(),
     onAuthenticationSuccess: vi.fn(),
@@ -161,7 +180,7 @@ beforeEach(() => {
     mocks.capsLockModified = null;
     mocks.channelListeners = [];
     mocks.queryParams = {};
-    mocks.userCode = null;
+    mocks.userCode = undefined;
     postFirstFactorMock.mockReset();
 });
 
@@ -186,6 +205,51 @@ describe("rendering", () => {
     it("renders passkey form when passkey login is enabled", () => {
         renderForm({ passkeyLogin: true });
         expect(screen.getByTestId("passkey-form")).toBeInTheDocument();
+    });
+
+    it("renders the external identity form when external identity login is enabled", () => {
+        renderForm({ externalIdentityLogin: true });
+
+        expect(screen.getByTestId("external-identity-form")).toBeInTheDocument();
+        expect(screen.queryByTestId("external-identity-link-notice")).not.toBeInTheDocument();
+        expect(screen.getByTestId("login-layout")).toHaveAttribute("data-title", "Sign in");
+    });
+
+    it("does not spin the password sign in button while an external identity sign in is in flight", () => {
+        renderForm({ externalIdentityLogin: true });
+
+        const button = screen.getByText("Sign in").closest("button")!;
+
+        expect(button.querySelector('[data-slot="spinner"]')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId("external-identity-start"));
+
+        expect(button).toBeDisabled();
+        expect(button.querySelector('[data-slot="spinner"]')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByTestId("external-identity-stop"));
+
+        expect(button).not.toBeDisabled();
+    });
+
+    it("does not submit the password sign in while an external identity sign in is in flight", () => {
+        renderForm({ externalIdentityLogin: true });
+
+        fireEvent.change(screen.getByLabelText("Username *"), { target: { value: "john" } });
+        fireEvent.change(screen.getByLabelText("Password *"), { target: { value: "password" } });
+        fireEvent.click(screen.getByTestId("external-identity-start"));
+
+        fireEvent.keyDown(screen.getByLabelText("Password *"), { key: "Enter" });
+
+        expect(postFirstFactorMock).not.toHaveBeenCalled();
+    });
+
+    it("renders the link notice instead of the external identity form when linking", () => {
+        renderForm({ externalIdentityLink: "google", externalIdentityLogin: true });
+
+        expect(screen.getByTestId("external-identity-link-notice")).toHaveAttribute("data-provider", "google");
+        expect(screen.queryByTestId("external-identity-form")).not.toBeInTheDocument();
+        expect(screen.getByTestId("login-layout")).toHaveAttribute("data-title", "Sign in to link your account");
     });
 
     it("renders reset password link when enabled", () => {
@@ -280,12 +344,12 @@ describe("sign in", () => {
             "john",
             "secret",
             false,
-            null,
-            null,
+            undefined,
+            undefined,
             "flow-id",
             "flow",
             "subflow",
-            null,
+            undefined,
         );
     });
 
@@ -590,7 +654,7 @@ describe("reset password", () => {
 
         fireEvent.click(screen.getByText("Reset password?"));
 
-        expect(mocks.navigate).toHaveBeenCalledWith("/reset-password/step1");
+        expect(mocks.navigate).toHaveBeenCalledWith({ to: "/reset-password/step1" });
     });
 
     it("opens the custom reset password URL when configured", () => {
@@ -723,5 +787,22 @@ describe("passkey integration", () => {
         renderForm({ passkeyLogin: true, rememberMe: true });
 
         expect(screen.getByTestId("passkey-form")).toHaveAttribute("data-remember-me", "true");
+    });
+});
+
+describe("password length", () => {
+    it("rejects a password longer than the maximum bytes without a request", async () => {
+        const { props } = renderForm();
+
+        fireEvent.change(getUsername(), { target: { value: "john" } });
+        fireEvent.change(getPassword(), { target: { value: "é".repeat(129) } });
+        fireEvent.click(screen.getByRole("button", { name: /Sign in/ }));
+
+        await waitFor(() => expect(getPassword()).toHaveAttribute("aria-invalid", "true"));
+        expect(mocks.createErrorNotification).toHaveBeenCalledWith(
+            "The password must not be longer than {{max}} bytes",
+        );
+        expect(postFirstFactorMock).not.toHaveBeenCalled();
+        expect(props.onAuthenticationStart).not.toHaveBeenCalled();
     });
 });

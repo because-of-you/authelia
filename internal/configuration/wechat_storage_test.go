@@ -27,7 +27,7 @@ func TestWeChatStorageConfiguration(t *testing.T) {
 	require.True(t, config.AuthenticationBackend.WeChatStorage.Enabled)
 	require.NotNil(t, config.WeChat)
 	require.True(t, config.WeChat.AutoRegister)
-	validator.ValidateAuthenticationBackend(&config.AuthenticationBackend, v)
+	validator.ValidateAuthenticationBackend(config, v)
 	require.Empty(t, v.Errors())
 	require.True(t, config.AuthenticationBackend.PasswordReset.Disable)
 }

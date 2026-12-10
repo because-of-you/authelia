@@ -34,6 +34,14 @@ func NewSQLiteProvider(config *schema.Configuration) (provider *SQLiteProvider, 
 	// All providers have differing SELECT existing table statements.
 	provider.sqlSelectExistingTables = querySQLiteSelectExistingTables
 
+	provider.sqlUpsertSession = fmt.Sprintf(queryFmtUpsertSessionSQLite, tableSession)
+	provider.sqlUpsertNewUserMetadata = fmt.Sprintf(queryFmtUpsertNewUserMetadataSQLite, tableUserMetadata)
+	provider.sqlUpsertUserMetadataSignInByUsername = fmt.Sprintf(queryFmtUpsertUserMetadataSignInByUsernameSQLite, tableUserMetadata)
+	provider.sqlUpsertUserMetadataPasswordChangedByUsername = fmt.Sprintf(queryFmtUpsertUserMetadataPasswordChangedByUsernameSQLite, tableUserMetadata)
+	provider.sqlInsertOAuth2BlacklistedJTI = fmt.Sprintf(queryFmtInsertOAuth2BlacklistedJTISQLite, tableOAuth2BlacklistedJTI)
+	provider.sqlInsertOAuth2RequestReplay = fmt.Sprintf(queryFmtInsertOAuth2RequestReplaySQLite, tableOAuth2RequestReplay)
+	provider.sqlLockRecoveryCodesByUsername = fmt.Sprintf(queryFmtLockRecoveryCodesByUsernameSQLite, tableRecoveryCodesLock)
+
 	return provider, nil
 }
 

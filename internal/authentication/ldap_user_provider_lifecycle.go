@@ -7,25 +7,46 @@ package authentication
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
 	"github.com/authelia/authelia/v4/internal/utils"
 )
+
+var ldapStartupCheckRetryDelay = time.Millisecond * 500
 
 // Close implements the UserProvider interface.
 func (p *LDAPUserProvider) Close() (err error) {
 	return p.factory.Close()
 }
 
-// StartupCheck implements the startup check provider interface.
+// StartupCheck implements the startup check provider interface. Network errors are retried up to 19 times with a 500ms
+// delay between attempts. Each attempt may block for up to the configured LDAP timeout per dial, and when pooling is
+// enabled initialization dials every pooled client sequentially, so an unreachable server which does not actively
+// refuse the connection can delay startup for a long time (up to roughly 19 * timeout, multiplied by the pool count when
+// pooling is enabled) before the startup check fails.
 func (p *LDAPUserProvider) StartupCheck() (err error) {
-	if err = p.factory.Initialize(); err != nil {
-		return err
-	}
-
 	var client LDAPExtendedClient
 
-	if client, err = p.factory.GetClient(WithPermitUnauthenticatedBind(p.config.PermitUnauthenticatedBind)); err != nil {
+	for i := 0; i < 19; i++ {
+		if i != 0 {
+			time.Sleep(ldapStartupCheckRetryDelay)
+		}
+
+		if err = p.factory.Initialize(); err == nil {
+			if client, err = p.factory.GetClient(WithPermitUnauthenticatedBind(p.config.PermitUnauthenticatedBind)); err == nil {
+				break
+			}
+		}
+
+		if !isLDAPNetworkError(err) {
+			return err
+		}
+
+		p.log.WithError(err).WithField("attempt", i+1).Debug("Error occurred connecting to the LDAP server during the startup check")
+	}
+
+	if err != nil {
 		return err
 	}
 
@@ -71,15 +92,15 @@ func (p *LDAPUserProvider) logStartupCheckDiscovery(discovery LDAPDiscovery) {
 		p.log.Warn("The configured LDAP server does not support discovery via searching the RootDSE.")
 	}
 
-	if !discovery.Extensions.PwdModify && !p.disableResetPassword &&
+	if !discovery.Extensions.PwdModify && !p.passwordWritesDisabled &&
 		p.config.Implementation != schema.LDAPImplementationActiveDirectory {
 		p.log.Warn("Your LDAP server implementation may not support a method for password hashing " +
 			"known to Authelia, it's strongly recommended you ensure your directory server hashes the password " +
 			"attribute when users reset their password via Authelia.")
 	}
 
-	if discovery.Extensions.TLS && !p.config.StartTLS && !p.config.Address.IsExplicitlySecure() {
-		p.log.Error("Your LDAP Server supports TLS but you don't appear to be utilizing it. We strongly " +
+	if discovery.Extensions.TLS && !p.config.StartTLS && p.config.Address.Scheme() == schema.AddressSchemeLDAP {
+		p.log.WithField("address", p.config.Address.String()).Warn("Your LDAP Server advertises support for StartTLS but it is not being used. We strongly " +
 			"recommend using the scheme 'ldaps://' or enabling the StartTLS option to secure connections with your " +
 			"LDAP Server.")
 	}

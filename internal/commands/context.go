@@ -9,7 +9,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"os"
 	"os/user"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,8 +55,11 @@ type CmdCtx struct {
 	trusted   *x509.CertPool
 
 	cconfig *CmdCtxConfig
+	cpaths  []string
 
 	factoryX509SystemCertPool utils.X509SystemCertPoolFactory
+
+	termReader TerminalReader
 }
 
 // NewCmdCtxConfig returns a new CmdCtxConfig.
@@ -100,6 +106,12 @@ func (ctx *CmdCtx) GetRandom() (random random.Provider) {
 // GetConfiguration returns *schema.Configuration satisfying part of the ServiceCtx.
 func (ctx *CmdCtx) GetConfiguration() *schema.Configuration {
 	return ctx.config
+}
+
+// GetConfigurationPaths returns the configuration file and directory paths which were loaded, satisfying part of the
+// ServiceCtx. The paths are retained separately to the CmdCtxConfig as it's discarded prior to the services running.
+func (ctx *CmdCtx) GetConfigurationPaths() (paths []string) {
+	return ctx.cpaths
 }
 
 // CheckSchemaVersion returns an error if the storage schema is not at the latest version.
@@ -383,6 +395,70 @@ func (ctx *CmdCtx) ConfigValidateSectionPasswordRunE(_ *cobra.Command, _ []strin
 	return fmt.Errorf("errors occurred validating the password configuration: %w", err)
 }
 
+// ConfigRequireExplicitRunE returns an error if a configuration file was not explicitly provided via the --config
+// flag or the X_AUTHELIA_CONFIG environment variable. This prevents commands from silently running against an empty
+// or default configuration when a fully specified config is required.
+func (ctx *CmdCtx) ConfigRequireExplicitRunE(cmd *cobra.Command, _ []string) (err error) {
+	var (
+		configs []string
+		result  XEnvCLIResult
+	)
+
+	if configs, result, err = loadXEnvCLIStringSliceValue(cmd, cmdFlagEnvNameConfig, cmdFlagNameConfig); err != nil {
+		return err
+	}
+
+	if result == XEnvCLIResultCLIImplicit || !slices.ContainsFunc(configs, isNotBlank) {
+		return fmt.Errorf("command requires a configuration file to be explicitly specified via the --%s flag or the %s environment variable", cmdFlagNameConfig, cmdFlagEnvNameConfig)
+	}
+
+	for _, config := range configs {
+		if !isNotBlank(config) {
+			continue
+		}
+
+		if err = configRequireDirectoryFiles(config); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func configRequireDirectoryFiles(config string) (err error) {
+	var (
+		path string
+		info os.FileInfo
+	)
+
+	if path, err = filepath.Abs(config); err != nil {
+		return fmt.Errorf("failed to determine absolute path for '%s': %w", config, err)
+	}
+
+	if info, err = os.Stat(path); err != nil || !info.IsDir() {
+		return nil
+	}
+
+	var entries []os.DirEntry
+
+	if entries, err = os.ReadDir(path); err != nil {
+		return fmt.Errorf("error occurred reading the configuration directory '%s': %w", path, err)
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+
+		switch filepath.Ext(entry.Name()) {
+		case utils.ExtYAML, utils.ExtYML, utils.ExtTOML, utils.ExtJSON:
+			return nil
+		}
+	}
+
+	return fmt.Errorf("the configuration directory '%s' does not contain any configuration files", path)
+}
+
 // ConfigEnsureExistsRunE logs the warnings and errors detected during the validations that have ran.
 func (ctx *CmdCtx) ConfigEnsureExistsRunE(cmd *cobra.Command, _ []string) (err error) {
 	var (
@@ -433,6 +509,8 @@ func (ctx *CmdCtx) HelperConfigLoadRunE(cmd *cobra.Command, _ []string) (err err
 	if ctx.cconfig.files, filters, err = loadXEnvCLIConfigValues(cmd, ctx.cconfig.validator); err != nil {
 		return err
 	}
+
+	ctx.cpaths = ctx.cconfig.files
 
 	ctx.cconfig.filters = make([]string, len(filters))
 

@@ -13,16 +13,18 @@ import (
 
 	"github.com/authelia/authelia/v4/internal/authentication"
 	"github.com/authelia/authelia/v4/internal/authorization"
+	"github.com/authelia/authelia/v4/internal/cache"
 	"github.com/authelia/authelia/v4/internal/clock"
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
+	"github.com/authelia/authelia/v4/internal/duo"
 	"github.com/authelia/authelia/v4/internal/expression"
+	"github.com/authelia/authelia/v4/internal/identity"
 	"github.com/authelia/authelia/v4/internal/metrics"
 	"github.com/authelia/authelia/v4/internal/notification"
 	"github.com/authelia/authelia/v4/internal/ntp"
 	"github.com/authelia/authelia/v4/internal/oidc"
 	"github.com/authelia/authelia/v4/internal/random"
 	"github.com/authelia/authelia/v4/internal/regulation"
-	"github.com/authelia/authelia/v4/internal/session"
 	"github.com/authelia/authelia/v4/internal/storage"
 	"github.com/authelia/authelia/v4/internal/templates"
 	"github.com/authelia/authelia/v4/internal/totp"
@@ -54,18 +56,30 @@ func NewProviders(config *schema.Configuration, caCertPool *x509.CertPool) (prov
 		errs = append(errs, err)
 	}
 
-	if providers.MetaDataService, err = webauthn.NewMetaDataProvider(config, providers.StorageProvider); err != nil {
+	if providers.WebAuthnMetaData, err = webauthn.NewMetaDataProvider(config, providers.StorageProvider); err != nil {
 		errs = append(errs, err)
 	}
 
 	providers.Authorizer = authorization.NewAuthorizer(config)
+	providers.ExternalIdentity = identity.NewProviders(config.AuthenticationBackend.ExternalIdentity, caCertPool)
 	providers.NTP = ntp.NewProvider(&config.NTP)
 	providers.PasswordPolicy = NewPasswordPolicyProvider(config.PasswordPolicy)
 	providers.Regulator = regulation.NewRegulator(config.Regulation, providers.StorageProvider, providers.Clock)
-	providers.SessionProvider = session.NewProvider(config.Session, caCertPool)
 	providers.TOTP = totp.NewTimeBasedProvider(config.TOTP)
 	providers.UserAttributeResolver = expression.NewUserAttributes(config)
 	providers.UserProvider = NewAuthenticationProvider(config, caCertPool, providers.StorageProvider)
+	providers.Duo = duo.New(config)
+
+	switch {
+	case config.Cache.Redis != nil:
+		providers.Cache = cache.NewRedisStandalone(config.Cache.Redis, caCertPool)
+	case config.Cache.RedisSentinel != nil:
+		providers.Cache = cache.NewRedisSentinel(config.Cache.RedisSentinel, caCertPool)
+	case config.Cache.RedisCluster != nil:
+		providers.Cache = cache.NewRedisCluster(config.Cache.RedisCluster, caCertPool)
+	default:
+		providers.Cache = cache.NewMemory()
+	}
 
 	switch {
 	case config.Notifier.SMTP != nil:
@@ -77,8 +91,16 @@ func NewProviders(config *schema.Configuration, caCertPool *x509.CertPool) (prov
 	providers.OpenIDConnect = oidc.NewOpenIDConnectProvider(config, providers.StorageProvider, providers.Templates)
 
 	if config.Telemetry.Metrics.Enabled {
-		if providers.Metrics, err = metrics.NewPrometheus(); err != nil {
+		var prom *metrics.Prometheus
+
+		if prom, err = metrics.NewPrometheus(); err != nil {
 			errs = append(errs, err)
+		} else {
+			if !config.RecoveryCodes.Disable {
+				prom.RegisterRecoveryCodeGauges(providers.StorageProvider)
+			}
+
+			providers.Metrics = prom
 		}
 	}
 
@@ -100,7 +122,7 @@ func NewAuthenticationProvider(config *schema.Configuration, caCertPool *x509.Ce
 	case config.AuthenticationBackend.File != nil:
 		return authentication.NewFileUserProvider(config.AuthenticationBackend.File)
 	case config.AuthenticationBackend.LDAP != nil:
-		return authentication.NewLDAPUserProvider(config.AuthenticationBackend, caCertPool)
+		provider = authentication.NewLDAPUserProvider(config.AuthenticationBackend, caCertPool, authentication.WithAdminPasswordWrites(IsPasswordResetAdminEnabled(config)))
 	case config.AuthenticationBackend.WeChatStorage != nil && config.AuthenticationBackend.WeChatStorage.Enabled:
 		if config.WeChat != nil && (config.WeChat.BridgeURL != "" || config.WeChat.BridgeKey != "") {
 			directory, err := wechat.NewBridge(config.WeChat.BridgeURL, config.WeChat.BridgeKey)
@@ -120,6 +142,20 @@ func NewAuthenticationProvider(config *schema.Configuration, caCertPool *x509.Ce
 	default:
 		return nil
 	}
+
+	return authentication.NewCachedUserProvider(provider, config.AuthenticationBackend.RefreshInterval)
+}
+
+// IsPasswordResetSelfServiceEnabled returns true when users can start a password reset themselves using the built-in
+// password reset flow, i.e. the password reset is not disabled and no custom URL replaces it.
+func IsPasswordResetSelfServiceEnabled(config *schema.Configuration) bool {
+	return !config.AuthenticationBackend.PasswordReset.Disable && config.AuthenticationBackend.PasswordReset.CustomURL.String() == ""
+}
+
+// IsPasswordResetAdminEnabled returns true when administrators can send a user a password reset, i.e. administration
+// and user management are both enabled.
+func IsPasswordResetAdminEnabled(config *schema.Configuration) bool {
+	return config.Administration.IsUserManagementEnabled()
 }
 
 func formatRequestMethod(method string) string {

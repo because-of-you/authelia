@@ -32,12 +32,20 @@ func (s *ActiveDirectorySuite) TestResetPassword() {
 	suite.Run(s.T(), NewResetPasswordScenario())
 }
 
+func (s *ActiveDirectorySuite) TestChangePasswordScenario() {
+	suite.Run(s.T(), NewChangePasswordScenario(NewPasswordChangeRequiredActiveDirectoryBackend()))
+}
+
 func (s *ActiveDirectorySuite) TestPasswordComplexity() {
 	suite.Run(s.T(), NewPasswordComplexityScenario())
 }
 
 func (s *ActiveDirectorySuite) TestSigninEmailScenario() {
 	suite.Run(s.T(), NewSigninEmailScenario())
+}
+
+func (s *ActiveDirectorySuite) TestUserManagement() {
+	suite.Run(s.T(), NewUserManagementAPIScenario())
 }
 
 func TestActiveDirectorySuite(t *testing.T) {

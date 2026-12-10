@@ -27,14 +27,16 @@ var (
 
 	headerSecFetchMode = []byte("Sec-Fetch-Mode")
 	headerSecFetchDest = []byte("Sec-Fetch-Dest")
+	headerSecFetchSite = []byte("Sec-Fetch-Site")
 
 	headerXForwardedURI    = []byte("X-Forwarded-URI")
 	headerXOriginalURL     = []byte("X-Original-URL")
 	headerXOriginalMethod  = []byte("X-Original-Method")
 	headerXForwardedMethod = []byte("X-Forwarded-Method")
 
-	headerVary   = []byte(fasthttp.HeaderVary)
-	headerOrigin = []byte(fasthttp.HeaderOrigin)
+	headerVary       = []byte(fasthttp.HeaderVary)
+	headerOrigin     = []byte(fasthttp.HeaderOrigin)
+	headerXCSRFToken = []byte("X-CSRF-Token")
 
 	headerAccessControlAllowCredentials = []byte(fasthttp.HeaderAccessControlAllowCredentials)
 	headerAccessControlAllowHeaders     = []byte(fasthttp.HeaderAccessControlAllowHeaders)
@@ -58,6 +60,15 @@ var (
 	headerCrossOriginEmbedderPolicy = []byte("Cross-Origin-Embedder-Policy")
 	headerCrossOriginResourcePolicy = []byte("Cross-Origin-Resource-Policy")
 	headerXDNSPrefetchControl       = []byte("X-DNS-Prefetch-Control")
+
+	headerForwarded = []byte(fasthttp.HeaderForwarded)
+	headerVia       = []byte(fasthttp.HeaderVia)
+)
+
+var (
+	headerPrefixXForwarded = []byte("X-Forwarded-")
+	headerPrefixXOriginal  = []byte("X-Original-")
+	headerPrefixXReal      = []byte("X-Real-")
 )
 
 // Header value strings.
@@ -83,6 +94,7 @@ var (
 	headerValueStrictOriginCrossOrigin = []byte("strict-origin-when-cross-origin")
 	headerValueDENY                    = []byte("DENY")
 	headerValueSameOrigin              = []byte("same-origin")
+	headerValueNone                    = []byte("none")
 	headerValueCrossOrigin             = []byte("cross-origin")
 	headerValueSameSite                = []byte("same-site")
 	headerValueUnsafeNone              = []byte("unsafe-none")
@@ -96,6 +108,8 @@ const (
 	strProtoHTTP2 = "HTTP/2"
 	strProtoHTTPS = "https"
 	strProtoHTTP  = "http"
+	strProtoWSS   = "wss"
+	strProtoWS    = "ws"
 	strSlash      = "/"
 	localhost     = "127.0.0.1"
 
@@ -118,6 +132,7 @@ const (
 	UserValueKeyOpenIDConnectResponseModeFormPost
 	UserValueKeyRawURI
 	UserValueRateLimitExempt
+	UserValueKeyAuthzEndpoint
 )
 
 // Router user value keys.
@@ -132,10 +147,11 @@ const (
 
 	ProviderNameNTP              = schema.ProviderNameNTP
 	ProviderNameStorage          = schema.ProviderNameStorage
+	ProviderNameCache            = schema.ProviderNameCache
 	ProviderNameUser             = schema.ProviderNameUser
-	ProviderNameSession          = schema.ProviderNameSession
 	ProviderNameNotification     = schema.ProviderNameNotification
 	ProviderNameExpressions      = schema.ProviderNameExpressions
+	ProviderNameDuo              = schema.ProviderNameDuo
 	ProviderNameWebAuthnMetaData = schema.ProviderNameWebAuthnMetaData
 )
 
@@ -176,12 +192,12 @@ const (
 
 var okMessageBytes = []byte("{\"status\":\"OK\"}")
 
-const (
-	messageOperationFailed                      = "Operation failed"
-	messageIdentityVerificationTokenAlreadyUsed = "The identity verification token has already been used"
-	messageIdentityVerificationTokenHasExpired  = "The identity verification token has expired"
-	messageIdentityVerificationTokenNotValidYet = "The identity verification token is only valid in the future"
-	messageIdentityVerificationTokenSig         = "The identity verification token has an invalid signature"
+var (
+	messageOperationFailed                      = ErrorMessageOperationFailed
+	messageIdentityVerificationTokenAlreadyUsed = ErrorMessageIdentityTokenUsed
+	messageIdentityVerificationTokenHasExpired  = ErrorMessageIdentityTokenExpired
+	messageIdentityVerificationTokenNotValidYet = ErrorMessageIdentityTokenNotYetValid
+	messageIdentityVerificationTokenSig         = ErrorMessageIdentityTokenInvalidSignature
 )
 
 var protoHostSeparator = []byte("://")

@@ -8,7 +8,7 @@
 #   docker build --build-arg AUTHELIA_PAM_REF=feat-foo \
 #                --build-arg AUTHELIA_PAM_REPO=https://github.com/authelia/pam.git
 
-FROM golang:1.27.3-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS builder
+FROM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
 
 RUN <<EOF
 set -eu
@@ -36,12 +36,12 @@ set -eu
 make -C shim
 EOF
 
-FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 RUN <<EOF
 set -eu
 apk --no-cache add linux-pam openssh-server-pam ca-certificates
-mkdir -p /var/run/sshd
+mkdir -p /var/run/sshd /etc/pam.d
 ssh-keygen -A
 adduser -D -s /bin/sh john
 echo "john:password" | chpasswd

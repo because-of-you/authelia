@@ -4,9 +4,9 @@
 
 import { KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useNavigate } from "@tanstack/react-router";
 import { BroadcastChannel } from "broadcast-channel";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router";
 
 import { Alert, AlertTitle } from "@components/UI/Alert";
 import { Button } from "@components/UI/Button";
@@ -25,12 +25,17 @@ import { useQueryParam } from "@hooks/QueryParam";
 import LoginLayout from "@layouts/LoginLayout";
 import { IsCapsLockModified } from "@services/CapsLock";
 import { postFirstFactor } from "@services/Password";
+import { PasswordMaxLength, isPasswordTooLong } from "@utils/PasswordLength";
+import ExternalIdentityForm from "@views/LoginPortal/FirstFactor/ExternalIdentityForm";
+import ExternalIdentityLinkNotice from "@views/LoginPortal/FirstFactor/ExternalIdentityLinkNotice";
 import PasskeyForm from "@views/LoginPortal/FirstFactor/PasskeyForm";
 import WeChatForm from "@views/LoginPortal/FirstFactor/WeChatForm";
 
 export interface Props {
     disabled: boolean;
     wechatLogin?: boolean;
+    externalIdentityLogin: boolean;
+    externalIdentityLink?: string;
     passkeyLogin: boolean;
     rememberMe: boolean;
     resetPassword: boolean;
@@ -64,6 +69,7 @@ const FirstFactorForm = function (props: Props) {
     const [passwordCapsLockPartial, setPasswordCapsLockPartial] = useState(false);
     const [passwordError, setPasswordError] = useState(false);
     const [loading, setLoading] = useState(false);
+    const [externalLoading, setExternalLoading] = useState(false);
 
     const usernameRef = useRef<HTMLInputElement | null>(null);
     const passwordRef = useRef<HTMLInputElement | null>(null);
@@ -106,7 +112,7 @@ const FirstFactorForm = function (props: Props) {
     };
 
     const handleSignIn = useCallback(async () => {
-        if (loading) {
+        if (loading || externalLoading) {
             return;
         }
 
@@ -118,6 +124,15 @@ const FirstFactorForm = function (props: Props) {
             if (password === "") {
                 setPasswordError(true);
             }
+            return;
+        }
+
+        if (isPasswordTooLong(password)) {
+            setPasswordError(true);
+            createErrorNotification(
+                translate("The password must not be longer than {{max}} bytes", { max: PasswordMaxLength }),
+            );
+
             return;
         }
 
@@ -152,6 +167,7 @@ const FirstFactorForm = function (props: Props) {
         }
     }, [
         loading,
+        externalLoading,
         username,
         password,
         props,
@@ -173,7 +189,7 @@ const FirstFactorForm = function (props: Props) {
             if (props.resetPasswordCustomURL) {
                 window.open(props.resetPasswordCustomURL);
             } else {
-                navigate(ResetPasswordStep1Route);
+                navigate({ to: ResetPasswordStep1Route });
             }
         }
     };
@@ -256,7 +272,7 @@ const FirstFactorForm = function (props: Props) {
 
     const passkeyForm = props.passkeyLogin ? (
         <PasskeyForm
-            disabled={disabled || loading}
+            disabled={disabled || loading || externalLoading}
             rememberMe={props.rememberMe}
             onAuthenticationError={(err) => createErrorNotification(err.message)}
             onAuthenticationStart={() => {
@@ -277,7 +293,10 @@ const FirstFactorForm = function (props: Props) {
     ) : null;
 
     return (
-        <LoginLayout id="first-factor-stage" title={translate("Sign in")}>
+        <LoginLayout
+            id="first-factor-stage"
+            title={props.externalIdentityLink ? translate("Sign in to link your account") : translate("Sign in")}
+        >
             {props.wechatLogin ? (
                 <div className="grid grid-cols-1 gap-5">
                     <WeChatForm
@@ -294,6 +313,11 @@ const FirstFactorForm = function (props: Props) {
             ) : (
                 <form id={"form-login"} onSubmit={(e) => e.preventDefault()}>
                     <div className="grid grid-cols-1 gap-5">
+                        {props.externalIdentityLink ? (
+                            <div className="w-full">
+                                <ExternalIdentityLinkNotice provider={props.externalIdentityLink} />
+                            </div>
+                        ) : null}
                         <div className="w-full">
                             <FloatingInput
                                 ref={usernameRef}
@@ -306,7 +330,7 @@ const FirstFactorForm = function (props: Props) {
                                 onChange={(v) => setUsername(v.target.value)}
                                 onFocus={() => setUsernameError(false)}
                                 autoCapitalize="none"
-                                autoComplete="username"
+                                autoComplete={props.passkeyLogin ? "username webauthn" : "username"}
                                 onKeyDown={handleUsernameKeyDown}
                             />
                         </div>
@@ -323,7 +347,7 @@ const FirstFactorForm = function (props: Props) {
                                 onChange={(v) => setPassword(v.target.value)}
                                 onFocus={() => setPasswordError(false)}
                                 type={showPassword ? "text" : "password"}
-                                autoComplete="current-password"
+                                autoComplete={props.passkeyLogin ? "current-password webauthn" : "current-password"}
                                 onKeyDown={handlePasswordKeyDown}
                                 onKeyUp={handlePasswordKeyUp}
                             />
@@ -365,7 +389,7 @@ const FirstFactorForm = function (props: Props) {
                                 type="submit"
                                 variant="default"
                                 className="w-full"
-                                disabled={disabled || loading}
+                                disabled={disabled || loading || externalLoading}
                                 onClick={handleSignIn}
                             >
                                 {translate("Sign in")}
@@ -373,6 +397,13 @@ const FirstFactorForm = function (props: Props) {
                             </Button>
                         </div>
                         {passkeyForm}
+                        {props.externalIdentityLogin && !props.externalIdentityLink ? (
+                            <ExternalIdentityForm
+                                disabled={disabled || loading}
+                                rememberMe={rememberMe}
+                                onLoadingChange={setExternalLoading}
+                            />
+                        ) : null}
                         {props.resetPassword || props.registrationURL ? (
                             <div className="-my-2 flex w-full flex-row justify-end">
                                 {props.registrationURL ? (

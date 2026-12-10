@@ -2,23 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-import { lazy, useState } from "react";
+import { ReactNode, createContext, lazy, use, useState } from "react";
 
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
+import { Outlet } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
-import { Route, Routes } from "react-router";
 
 import LogoutButton from "@components/LogoutButton";
 import SwitchUserButton from "@components/SwitchUserButton";
 import { Button } from "@components/UI/Button";
-import {
-    SecondFactorPasswordSubRoute,
-    SecondFactorPushSubRoute,
-    SecondFactorTOTPSubRoute,
-    SecondFactorWebAuthnSubRoute,
-    SettingsRoute,
-    SettingsTwoFactorAuthenticationSubRoute,
-} from "@constants/Routes";
+import { SettingsRoute, SettingsTwoFactorAuthenticationSubRoute } from "@constants/Routes";
 import { useLocalStorageMethodContext } from "@contexts/LocalStorageMethodContext";
 import { useNotifications } from "@contexts/NotificationsContext";
 import { useFlowPresent } from "@hooks/Flow";
@@ -35,6 +28,7 @@ const OneTimePasswordMethod = lazy(() => import("@views/LoginPortal/SecondFactor
 const PushNotificationMethod = lazy(() => import("@views/LoginPortal/SecondFactor/PushNotificationMethod"));
 const WebAuthnMethod = lazy(() => import("@views/LoginPortal/SecondFactor/WebAuthnMethod"));
 const PasswordMethod = lazy(() => import("@views/LoginPortal/SecondFactor/PasswordMethod"));
+const RecoveryCodeMethod = lazy(() => import("@views/LoginPortal/SecondFactor/RecoveryCodeMethod"));
 
 export interface Props {
     authenticationLevel: AuthenticationLevel;
@@ -56,6 +50,7 @@ const SecondFactorForm = function (props: Props) {
     const { createErrorNotification } = useNotifications();
 
     const [methodSelectionOpen, setMethodSelectionOpen] = useState(false);
+    const [recoveryCodeMode, setRecoveryCodeMode] = useState(false);
     const stateWebAuthnSupported = browserSupportsWebAuthn();
 
     const handleMethodSelectionClick = () => {
@@ -83,6 +78,53 @@ const SecondFactorForm = function (props: Props) {
     };
 
     const showMethods = props.factorKnowledge && props.configuration.available_methods.size > 1;
+
+    const methods: SecondFactorMethodViews = {
+        oneTimePassword: (
+            <OneTimePasswordMethod
+                id={"one-time-password-method"}
+                authenticationLevel={props.authenticationLevel}
+                // Whether the user has a TOTP secret registered already
+                registered={props.userInfo.has_totp}
+                onRegisterClick={() => {
+                    navigate(`${SettingsRoute}${SettingsTwoFactorAuthenticationSubRoute}`);
+                }}
+                onSignInError={(err) => createErrorNotification(err.message)}
+                onSignInSuccess={props.onAuthenticationSuccess}
+            />
+        ),
+        password: (
+            <PasswordMethod
+                id="password-method"
+                authenticationLevel={props.authenticationLevel}
+                onAuthenticationSuccess={props.onAuthenticationSuccess}
+            />
+        ),
+        pushNotification: (
+            <PushNotificationMethod
+                id={"push-notification-method"}
+                authenticationLevel={props.authenticationLevel}
+                duoSelfEnrollment={props.duoSelfEnrollment}
+                registered={props.userInfo.has_duo}
+                onSelectionClick={props.onMethodChanged}
+                onSignInError={(err) => createErrorNotification(err.message)}
+                onSignInSuccess={props.onAuthenticationSuccess}
+            />
+        ),
+        webauthn: (
+            <WebAuthnMethod
+                id={"webauthn-method"}
+                authenticationLevel={props.authenticationLevel}
+                // Whether the user has a WebAuthn device registered already
+                registered={props.userInfo.has_webauthn}
+                onRegisterClick={() => {
+                    navigate(`${SettingsRoute}${SettingsTwoFactorAuthenticationSubRoute}`);
+                }}
+                onSignInError={(err) => createErrorNotification(err.message)}
+                onSignInSuccess={props.onAuthenticationSuccess}
+            />
+        ),
+    };
 
     return (
         <LoginLayout
@@ -118,68 +160,70 @@ const SecondFactorForm = function (props: Props) {
                     ) : null}
                 </div>
                 <div className="my-4 min-w-[300px] rounded-[10px] border border-border p-8">
-                    <Routes>
-                        <Route
-                            path={SecondFactorPasswordSubRoute}
-                            element={
-                                <PasswordMethod
-                                    id="password-method"
-                                    authenticationLevel={props.authenticationLevel}
-                                    onAuthenticationSuccess={props.onAuthenticationSuccess}
-                                />
-                            }
+                    {recoveryCodeMode ? (
+                        <RecoveryCodeMethod
+                            id={"recovery-code-method"}
+                            onSignInError={(err) => createErrorNotification(err.message)}
+                            onSignInSuccess={props.onAuthenticationSuccess}
+                            onCancel={() => setRecoveryCodeMode(false)}
                         />
-                        <Route
-                            path={SecondFactorTOTPSubRoute}
-                            element={
-                                <OneTimePasswordMethod
-                                    id={"one-time-password-method"}
-                                    authenticationLevel={props.authenticationLevel}
-                                    // Whether the user has a TOTP secret registered already
-                                    registered={props.userInfo.has_totp}
-                                    onRegisterClick={() => {
-                                        navigate(`${SettingsRoute}${SettingsTwoFactorAuthenticationSubRoute}`);
-                                    }}
-                                    onSignInError={(err) => createErrorNotification(err.message)}
-                                    onSignInSuccess={props.onAuthenticationSuccess}
-                                />
-                            }
-                        />
-                        <Route
-                            path={SecondFactorWebAuthnSubRoute}
-                            element={
-                                <WebAuthnMethod
-                                    id={"webauthn-method"}
-                                    authenticationLevel={props.authenticationLevel}
-                                    // Whether the user has a WebAuthn device registered already
-                                    registered={props.userInfo.has_webauthn}
-                                    onRegisterClick={() => {
-                                        navigate(`${SettingsRoute}${SettingsTwoFactorAuthenticationSubRoute}`);
-                                    }}
-                                    onSignInError={(err) => createErrorNotification(err.message)}
-                                    onSignInSuccess={props.onAuthenticationSuccess}
-                                />
-                            }
-                        />
-                        <Route
-                            path={SecondFactorPushSubRoute}
-                            element={
-                                <PushNotificationMethod
-                                    id={"push-notification-method"}
-                                    authenticationLevel={props.authenticationLevel}
-                                    duoSelfEnrollment={props.duoSelfEnrollment}
-                                    registered={props.userInfo.has_duo}
-                                    onSelectionClick={props.onMethodChanged}
-                                    onSignInError={(err) => createErrorNotification(err.message)}
-                                    onSignInSuccess={props.onAuthenticationSuccess}
-                                />
-                            }
-                        />
-                    </Routes>
+                    ) : (
+                        <SecondFactorMethodViewsContext value={methods}>
+                            <Outlet />
+                        </SecondFactorMethodViewsContext>
+                    )}
+                    {!recoveryCodeMode && props.factorKnowledge && props.userInfo.has_recovery_codes ? (
+                        <div className="mt-4 text-center">
+                            <Button
+                                id={"recovery-code-link"}
+                                variant={"ghost"}
+                                className="text-sm tracking-wide"
+                                color={"secondary"}
+                                onClick={() => setRecoveryCodeMode(true)}
+                            >
+                                {translate("Use a recovery code instead")}
+                            </Button>
+                        </div>
+                    ) : null}
                 </div>
             </div>
         </LoginLayout>
     );
 };
+
+interface SecondFactorMethodViews {
+    oneTimePassword: ReactNode;
+    password: ReactNode;
+    pushNotification: ReactNode;
+    webauthn: ReactNode;
+}
+
+const SecondFactorMethodViewsContext = createContext<null | SecondFactorMethodViews>(null);
+
+function useSecondFactorMethodView(method: keyof SecondFactorMethodViews) {
+    const methods = use(SecondFactorMethodViewsContext);
+
+    if (methods === null) {
+        throw new Error("Second factor method views must be rendered within the SecondFactorForm route");
+    }
+
+    return methods[method];
+}
+
+export function PasswordMethodView() {
+    return useSecondFactorMethodView("password");
+}
+
+export function OneTimePasswordMethodView() {
+    return useSecondFactorMethodView("oneTimePassword");
+}
+
+export function WebAuthnMethodView() {
+    return useSecondFactorMethodView("webauthn");
+}
+
+export function PushNotificationMethodView() {
+    return useSecondFactorMethodView("pushNotification");
+}
 
 export default SecondFactorForm;

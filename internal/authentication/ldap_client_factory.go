@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -152,7 +154,8 @@ type PooledLDAPClientFactory struct {
 	sleep   time.Duration
 }
 
-// Initialize fills the pool with clients. It's safe to call multiple times, only the first call has an effect.
+// Initialize fills the pool with clients. It's safe to call multiple times, only the first successful call has an
+// effect. If no clients could be established the pool is reset so a subsequent call will attempt to fill it again.
 func (f *PooledLDAPClientFactory) Initialize() (err error) {
 	f.mu.Lock()
 
@@ -206,7 +209,15 @@ func (f *PooledLDAPClientFactory) Initialize() (err error) {
 	}
 
 	if len(errs) == f.count {
-		return fmt.Errorf("errors occurred initializing the client pool: no connections could be established")
+		f.mu.Lock()
+
+		if !f.closing {
+			f.pool = nil
+		}
+
+		f.mu.Unlock()
+
+		return fmt.Errorf("errors occurred initializing the client pool: no connections could be established: %w", errors.Join(errs...))
 	}
 
 	return nil
@@ -553,9 +564,14 @@ func ldapDialBind(log *logrus.Entry, config *schema.AuthenticationBackendLDAP, d
 
 func ldapDialBindOpts(log *logrus.Entry, config *schema.AuthenticationBackendLDAP, dialer LDAPClientDialer, tls *tls.Config, dialOpts []ldap.DialOpt, options *LDAPClientFactoryOptions) (client LDAPExtendedClient, err error) {
 	var base LDAPBaseClient
+
+	start := time.Now()
+
 	if base, err = dialer.DialURL(options.Address, dialOpts...); err != nil {
 		return nil, fmt.Errorf("error occurred dialing address: %w", err)
 	}
+
+	log.WithField("address", options.Address).WithField("rtt", time.Since(start)).Trace("Performed LDAP dial")
 
 	base.SetTimeout(config.Timeout)
 
@@ -569,15 +585,31 @@ func ldapDialBindOpts(log *logrus.Entry, config *schema.AuthenticationBackendLDA
 		discovery:      discovery,
 	}
 
-	if tls != nil && !config.Address.IsExplicitlySecure() && config.StartTLS {
+	scheme := ldapAddressScheme(options.Address)
+	startTLS := config.StartTLS && scheme != schema.AddressSchemeLDAPS
+
+	// The configured address is reported once by the startup check, so only referrals are reported per connection.
+	if !startTLS && scheme == schema.AddressSchemeLDAP && discovery.Extensions.TLS && options.Address != config.Address.String() {
+		log.WithField("address", options.Address).Warn("Your LDAP Server advertises support for StartTLS but it is not being used. We strongly " +
+			"recommend using the scheme 'ldaps://' or enabling the StartTLS option to secure connections with your " +
+			"LDAP Server.")
+	}
+
+	if tls != nil && startTLS {
+		start = time.Now()
+
 		if err = client.StartTLS(tls); err != nil {
 			_ = client.Close()
 
 			return nil, fmt.Errorf("error occurred performing starttls: %w", err)
 		}
+
+		log.WithField("rtt", time.Since(start)).Trace("Performed LDAP starttls")
 	}
 
 	// TODO: Add additional bind logic here, such as MD5Bind, NTLMBind, NTLMUnauthenticatedBind, etc.
+	start = time.Now()
+
 	switch {
 	case options.Password == "" && options.PermitUnauthenticatedBind:
 		err = client.UnauthenticatedBind(options.Username)
@@ -591,5 +623,16 @@ func ldapDialBindOpts(log *logrus.Entry, config *schema.AuthenticationBackendLDA
 		return nil, fmt.Errorf("error occurred performing bind: %w", err)
 	}
 
+	log.WithField("username", options.Username).WithField("rtt", time.Since(start)).Trace("Performed LDAP bind")
+
 	return client, nil
+}
+
+func ldapAddressScheme(address string) string {
+	u, err := url.Parse(address)
+	if err != nil {
+		return ""
+	}
+
+	return strings.ToLower(u.Scheme)
 }

@@ -10,43 +10,19 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
 	"github.com/authelia/authelia/v4/internal/middlewares"
 	"github.com/authelia/authelia/v4/internal/mocks"
-	"github.com/authelia/authelia/v4/internal/session"
 	"github.com/authelia/authelia/v4/internal/templates"
 )
-
-const (
-	assetsOpenAPIPath = "public_html/api/openapi.yml"
-	localOpenAPIPath  = "../../api/openapi.yml"
-)
-
-type ReadFileOpenAPI struct{}
-
-func (lfs *ReadFileOpenAPI) Open(name string) (fs.File, error) {
-	switch name {
-	case assetsOpenAPIPath:
-		return os.Open(localOpenAPIPath)
-	default:
-		return assets.Open(name)
-	}
-}
-
-func (lfs *ReadFileOpenAPI) ReadFile(name string) ([]byte, error) {
-	switch name {
-	case assetsOpenAPIPath:
-		return os.ReadFile(localOpenAPIPath)
-	default:
-		return assets.ReadFile(name)
-	}
-}
 
 func TestShouldTemplateOpenAPI(t *testing.T) {
 	provider, err := templates.New(templates.Config{})
@@ -67,7 +43,7 @@ func TestShouldTemplateOpenAPI(t *testing.T) {
 		},
 	}
 
-	mock.Ctx.Providers.SessionProvider = session.NewProvider(mock.Ctx.Configuration.Session, nil)
+	mock.ResetSessionProvider()
 
 	opts := NewTemplatedFileOptions(&mock.Ctx.Configuration)
 
@@ -85,6 +61,9 @@ func TestShouldTemplateOpenAPI(t *testing.T) {
 
 	assert.NotEqual(t, "", body)
 	assert.Contains(t, body, "example: 'https://auth.example.com/?rd=https%3A%2F%2Fexample.com%2F&rm=GET'")
+	assert.Contains(t, body, "name: '__Host-Http-authelia_session'")
+	assert.Contains(t, body, "name: '__Secure-authelia_session_authz'")
+	assert.NotContains(t, body, "/api/health/verbose:")
 }
 
 func TestServeTemplatedFile(t *testing.T) {
@@ -162,7 +141,7 @@ func TestServeTemplatedFile(t *testing.T) {
 				},
 			}
 
-			mock.Ctx.Providers.SessionProvider = session.NewProvider(mock.Ctx.Configuration.Session, nil)
+			mock.ResetSessionProvider()
 
 			opts := NewTemplatedFileOptions(&mock.Ctx.Configuration)
 
@@ -187,37 +166,16 @@ func TestServeTemplatedFile(t *testing.T) {
 			if tc.expectCSP {
 				csp := string(mock.Ctx.Response.Header.Peek(fasthttp.HeaderContentSecurityPolicy))
 				assert.NotEmpty(t, csp)
+
+				if tc.cspTemplate == "" {
+					assert.Contains(t, csp, "img-src 'self' data:;")
+					assert.NotContains(t, csp, "${OIDC_CLIENT_LOGO_URIS}")
+				} else {
+					assert.NotContains(t, csp, "${OIDC_CLIENT_LOGO_URIS}")
+					assert.NotContains(t, csp, "${NONCE}")
+				}
 			}
 		})
-	}
-}
-
-const tmplTestPortalIndex = `<!doctype html>
-<html lang="{{ .Language }}">
-    <head>
-        <meta property="csp-nonce" content="{{ .CSPNonce }}" />
-    </head>
-    <body data-theme="{{ .Theme }}" data-rememberme="{{ .RememberMe }}">
-        <div id="root"></div>
-    </body>
-</html>`
-
-var reTestCSPNonce = regexp.MustCompile(`'nonce-([a-zA-Z0-9]{32})'`)
-
-// ReadFilePortalIndex substitutes the portal index template so the per request values can be asserted without having
-// built the frontend.
-type ReadFilePortalIndex struct{}
-
-func (lfs *ReadFilePortalIndex) Open(name string) (fs.File, error) {
-	return assets.Open(name)
-}
-
-func (lfs *ReadFilePortalIndex) ReadFile(name string) ([]byte, error) {
-	switch name {
-	case "public_html/index.html":
-		return []byte(tmplTestPortalIndex), nil
-	default:
-		return assets.ReadFile(name)
 	}
 }
 
@@ -246,8 +204,6 @@ func TestServeTemplatedFileShouldServeIdentityWithPerRequestNonce(t *testing.T) 
 
 		require.Equal(t, fasthttp.StatusOK, mock.Ctx.Response.StatusCode())
 
-		// The index is templated per request so it can't be pre-compressed, and it's small enough that compressing it
-		// on the fly isn't worthwhile.
 		assert.Empty(t, mock.Ctx.Response.Header.Peek(fasthttp.HeaderContentEncoding))
 		assert.Contains(t, string(mock.Ctx.Response.Header.ContentType()), "text/html")
 
@@ -268,9 +224,6 @@ func TestServeTemplatedFileShouldServeIdentityWithPerRequestNonce(t *testing.T) 
 	assert.NotEqual(t, nonces[0], nonces[1])
 }
 
-// The direct handler test above can't show that the route which actually serves the portal is the templated one, so
-// this drives the registered "/" route to prove the index reaching a client is neither compressed nor shared between
-// requests.
 func TestHandlerMainShouldServeTemplatedIndexUncompressed(t *testing.T) {
 	provider, err := templates.New(templates.Config{})
 	require.NoError(t, err)
@@ -389,7 +342,7 @@ func TestETagRootURL(t *testing.T) {
 				},
 			}
 
-			mock.Ctx.Providers.SessionProvider = session.NewProvider(mock.Ctx.Configuration.Session, nil)
+			mock.ResetSessionProvider()
 
 			mock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedProto, "https")
 			mock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedHost, "auth.example.com")
@@ -401,7 +354,7 @@ func TestETagRootURL(t *testing.T) {
 
 				firstMock.Ctx.Configuration.Server = schema.DefaultServerConfiguration
 				firstMock.Ctx.Configuration.Session = mock.Ctx.Configuration.Session
-				firstMock.Ctx.Providers.SessionProvider = session.NewProvider(firstMock.Ctx.Configuration.Session, nil)
+				firstMock.ResetSessionProvider()
 				firstMock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedProto, "https")
 				firstMock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedHost, "auth.example.com")
 				firstMock.Ctx.Request.Header.Set("X-Forwarded-URI", "/api/openapi.yml")
@@ -428,12 +381,13 @@ func TestETagRootURL(t *testing.T) {
 
 func TestNewTemplatedFileOptions(t *testing.T) {
 	testCases := []struct {
-		name                   string
-		config                 *schema.Configuration
-		expectedResetPassword  string
-		expectedPasswordChange string
-		expectedTheme          string
-		expectedPasskeyLogin   string
+		name                          string
+		config                        *schema.Configuration
+		expectedResetPassword         string
+		expectedPasswordChange        string
+		expectedTheme                 string
+		expectedPasskeyLogin          string
+		expectedExternalIdentityLogin string
 	}{
 		{
 			"ShouldReturnDefaultOptions",
@@ -441,6 +395,7 @@ func TestNewTemplatedFileOptions(t *testing.T) {
 			"true",
 			"true",
 			"",
+			"false",
 			"false",
 		},
 		{
@@ -456,6 +411,7 @@ func TestNewTemplatedFileOptions(t *testing.T) {
 			"true",
 			"",
 			"false",
+			"false",
 		},
 		{
 			"ShouldEnablePasskeyLogin",
@@ -468,6 +424,7 @@ func TestNewTemplatedFileOptions(t *testing.T) {
 			"true",
 			"",
 			"true",
+			"false",
 		},
 		{
 			"ShouldSetTheme",
@@ -477,6 +434,7 @@ func TestNewTemplatedFileOptions(t *testing.T) {
 			"true",
 			"true",
 			"dark",
+			"false",
 			"false",
 		},
 		{
@@ -492,6 +450,37 @@ func TestNewTemplatedFileOptions(t *testing.T) {
 			"false",
 			"",
 			"false",
+			"false",
+		},
+		{
+			"ShouldEnableExternalIdentityLogin",
+			&schema.Configuration{
+				AuthenticationBackend: schema.AuthenticationBackend{
+					ExternalIdentity: &schema.AuthenticationBackendExternalIdentity{
+						Providers: []schema.AuthenticationBackendExternalIdentityProvider{
+							{ID: "example", Name: "Example", Issuer: "https://example.com"},
+						},
+					},
+				},
+			},
+			"true",
+			"true",
+			"",
+			"false",
+			"true",
+		},
+		{
+			"ShouldNotEnableExternalIdentityLoginWithoutProviders",
+			&schema.Configuration{
+				AuthenticationBackend: schema.AuthenticationBackend{
+					ExternalIdentity: &schema.AuthenticationBackendExternalIdentity{},
+				},
+			},
+			"true",
+			"true",
+			"",
+			"false",
+			"false",
 		},
 	}
 
@@ -504,6 +493,168 @@ func TestNewTemplatedFileOptions(t *testing.T) {
 			assert.Equal(t, tc.expectedPasswordChange, opts.PasswordChange)
 			assert.Equal(t, tc.expectedTheme, opts.Theme)
 			assert.Equal(t, tc.expectedPasskeyLogin, opts.PasskeyLogin)
+			assert.Equal(t, tc.expectedExternalIdentityLogin, opts.ExternalIdentityLogin)
+		})
+	}
+}
+
+func TestNewTemplatedFileOptionsPasswordReset(t *testing.T) {
+	customURL := url.URL{Scheme: "https", Host: "reset.example.com"}
+
+	testCases := []struct {
+		Name                   string
+		Disable                bool
+		CustomURL              url.URL
+		Administration         schema.Administration
+		ExpectedStart          bool
+		ExpectedFinish         bool
+		ExpectedResetPassword  string
+		ExpectedResetCustomURL string
+	}{
+		{
+			Name:                  "ShouldEnableBothWhenResetEnabledWithoutAdministration",
+			ExpectedStart:         true,
+			ExpectedFinish:        true,
+			ExpectedResetPassword: "true",
+		},
+		{
+			Name:                  "ShouldEnableBothWhenResetEnabledWithUserManagement",
+			Administration:        schema.Administration{Enabled: true, EnableUserManagement: true},
+			ExpectedStart:         true,
+			ExpectedFinish:        true,
+			ExpectedResetPassword: "true",
+		},
+		{
+			Name:                  "ShouldDisableBothWhenResetDisabledWithoutAdministration",
+			Disable:               true,
+			ExpectedResetPassword: "false",
+		},
+		{
+			Name:                  "ShouldDisableBothWhenResetDisabledWithAdministrationWithoutUserManagement",
+			Disable:               true,
+			Administration:        schema.Administration{Enabled: true},
+			ExpectedResetPassword: "false",
+		},
+		{
+			Name:                  "ShouldEnableFinishOnlyWhenResetDisabledWithUserManagement",
+			Disable:               true,
+			Administration:        schema.Administration{Enabled: true, EnableUserManagement: true},
+			ExpectedFinish:        true,
+			ExpectedResetPassword: "false",
+		},
+		{
+			Name:                   "ShouldDisableBothWhenCustomURLWithoutAdministration",
+			CustomURL:              customURL,
+			ExpectedResetPassword:  "true",
+			ExpectedResetCustomURL: "https://reset.example.com",
+		},
+		{
+			Name:                   "ShouldEnableFinishOnlyWhenCustomURLWithUserManagement",
+			CustomURL:              customURL,
+			Administration:         schema.Administration{Enabled: true, EnableUserManagement: true},
+			ExpectedFinish:         true,
+			ExpectedResetPassword:  "true",
+			ExpectedResetCustomURL: "https://reset.example.com",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			opts := NewTemplatedFileOptions(&schema.Configuration{
+				AuthenticationBackend: schema.AuthenticationBackend{
+					PasswordReset: schema.AuthenticationBackendPasswordReset{
+						Disable:   tc.Disable,
+						CustomURL: tc.CustomURL,
+					},
+				},
+				Administration: tc.Administration,
+			})
+
+			assert.Equal(t, tc.ExpectedStart, opts.EndpointsPasswordResetStart)
+			assert.Equal(t, tc.ExpectedFinish, opts.EndpointsPasswordResetFinish)
+			assert.Equal(t, tc.ExpectedResetPassword, opts.ResetPassword)
+			assert.Equal(t, tc.ExpectedResetCustomURL, opts.ResetPasswordCustomURL)
+
+			data := opts.OpenAPIData("/", "/api", "example.com", "", "nonce")
+
+			assert.Equal(t, tc.ExpectedStart, data.PasswordResetStart)
+			assert.Equal(t, tc.ExpectedFinish, data.PasswordResetFinish)
+		})
+	}
+}
+
+func TestServeTemplatedOpenAPI(t *testing.T) {
+	provider, err := templates.New(templates.Config{})
+	require.NoError(t, err)
+
+	require.NoError(t, provider.LoadTemplatedAssets(&ReadFileOpenAPI{}))
+
+	start := []string{
+		"\n  /api/reset-password/identity/start:\n",
+		"\n    handlers.PasswordResetStep1RequestBody:\n",
+	}
+
+	finish := []string{
+		"\n  - name: Password Reset\n",
+		"\n  /api/reset-password/identity/finish:\n",
+		"\n  /api/reset-password:\n    post:\n",
+		"\n    delete:\n      operationId: deleteResetPassword\n",
+		"\n    handlers.PasswordResetStep2RequestBody:\n",
+		"\n    handlers.PasswordResetBodyDELETE:\n",
+		"\n    middlewares.IdentityVerificationFinishBody:\n",
+	}
+
+	testCases := []struct {
+		Name   string
+		Start  bool
+		Finish bool
+	}{
+		{Name: "ShouldRenderStartAndFinish", Start: true, Finish: true},
+		{Name: "ShouldRenderStartOnly", Start: true},
+		{Name: "ShouldRenderFinishOnly", Finish: true},
+		{Name: "ShouldRenderNeither"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			mock := mocks.NewMockAutheliaCtx(t)
+
+			mock.Ctx.Configuration.Server = schema.DefaultServerConfiguration
+			mock.Ctx.Configuration.Session = schema.Session{
+				Cookies: []schema.SessionCookie{
+					{
+						Domain: "example.com",
+					},
+				},
+			}
+
+			mock.ResetSessionProvider()
+
+			opts := NewTemplatedFileOptions(&mock.Ctx.Configuration)
+			opts.EndpointsPasswordResetStart = tc.Start
+			opts.EndpointsPasswordResetFinish = tc.Finish
+
+			mock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedProto, "https")
+			mock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedHost, "auth.example.com")
+			mock.Ctx.Request.Header.Set("X-Forwarded-URI", "/api/openapi.yml")
+
+			ServeTemplatedOpenAPI(provider.GetAssetOpenAPISpecTemplate(), opts)(mock.Ctx)
+
+			require.Equal(t, fasthttp.StatusOK, mock.Ctx.Response.StatusCode())
+
+			body := string(mock.Ctx.Response.Body())
+
+			var spec map[string]any
+
+			require.NoError(t, yaml.Unmarshal([]byte(body), &spec))
+
+			for _, expected := range start {
+				assert.Equal(t, tc.Start, strings.Contains(body, expected), expected)
+			}
+
+			for _, expected := range finish {
+				assert.Equal(t, tc.Finish, strings.Contains(body, expected), expected)
+			}
 		})
 	}
 }
@@ -559,54 +710,202 @@ func TestNewTemplatedFileOptionsTOTPApps(t *testing.T) {
 
 func TestTemplatedFileOptionsCommonData(t *testing.T) {
 	testCases := []struct {
-		name       string
-		rememberMe string
-		expectedRM string
+		name           string
+		rememberMe     string
+		passkeyLogin   string
+		csrfCookieName string
+		expectedRM     string
+		expectedPL     string
+		expectedCSRF   string
 	}{
 		{
-			"ShouldReturnDefaultRememberMe",
+			"ShouldReturnDefaults",
+			"",
+			"",
 			"",
 			"true",
+			"false",
+			"__Host-authelia_session_csrf",
 		},
 		{
 			"ShouldOverrideRememberMe",
 			"false",
+			"",
+			"",
 			"false",
+			"false",
+			"__Host-authelia_session_csrf",
+		},
+		{
+			"ShouldOverridePasskeyLogin",
+			"",
+			"true",
+			"",
+			"true",
+			"true",
+			"__Host-authelia_session_csrf",
+		},
+		{
+			"ShouldOverrideCSRFCookieName",
+			"",
+			"",
+			"example2_session_csrf",
+			"true",
+			"false",
+			"example2_session_csrf",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := NewTemplatedFileOptions(&schema.Configuration{})
+			opts := NewTemplatedFileOptions(&schema.Configuration{
+				Session: schema.Session{
+					SessionCookieCommon: schema.SessionCookieCommon{
+						Name: "authelia_session",
+					},
+				},
+			})
 
-			data := opts.CommonData("/", "/", "example.com", "nonce123", "en", "", tc.rememberMe)
+			data := opts.CommonData("/", "/", "example.com", "nonce123", "en", "", tc.rememberMe, tc.passkeyLogin, tc.csrfCookieName)
 
 			assert.Equal(t, "/", data.Base)
 			assert.Equal(t, "example.com", data.Domain)
 			assert.Equal(t, "nonce123", data.CSPNonce)
 			assert.Equal(t, "en", data.Language)
 			assert.Equal(t, tc.expectedRM, data.RememberMe)
+			assert.Equal(t, tc.expectedPL, data.PasskeyLogin)
+			assert.Equal(t, opts.ExternalIdentityLogin, data.ExternalIdentityLogin)
+			assert.Equal(t, tc.expectedCSRF, data.CSRFCookieName)
+		})
+	}
+}
+
+func TestServeTemplatedFileShouldServePasskeyLoginPerOrigin(t *testing.T) {
+	tmpl, err := templates.New(templates.Config{})
+	require.NoError(t, err)
+
+	require.NoError(t, tmpl.LoadTemplatedAssets(&ReadFilePortalIndex{}))
+
+	parties := map[string]schema.WebAuthnRelyingParty{
+		"login.example.com": {
+			Origins: []*url.URL{{Scheme: "https", Host: "login.example.com"}},
+		},
+	}
+
+	testCases := []struct {
+		name     string
+		config   schema.WebAuthn
+		host     string
+		expected string
+	}{
+		{"ShouldEnableWithoutRelyingParties", schema.WebAuthn{EnablePasskeyLogin: true}, "auth.example.com", "true"},
+		{"ShouldEnableForRelyingPartyOrigin", schema.WebAuthn{EnablePasskeyLogin: true, RelyingParties: parties}, "login.example.com", "true"},
+		{"ShouldDisableForUnlistedOrigin", schema.WebAuthn{EnablePasskeyLogin: true, RelyingParties: parties}, "auth.example.com", "false"},
+		{"ShouldDisableWhenPasskeyLoginDisabled", schema.WebAuthn{RelyingParties: parties}, "login.example.com", "false"},
+		{"ShouldDisableWhenWebAuthnDisabled", schema.WebAuthn{Disable: true, EnablePasskeyLogin: true}, "auth.example.com", "false"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := mocks.NewMockAutheliaCtx(t)
+			defer mock.Close()
+
+			mock.Ctx.Configuration.Server = schema.DefaultServerConfiguration
+			mock.Ctx.Configuration.WebAuthn = tc.config
+
+			handler := ServeTemplatedFile(tmpl.GetAssetIndexTemplate(), NewTemplatedFileOptions(&mock.Ctx.Configuration))
+
+			mock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedProto, "https")
+			mock.Ctx.Request.Header.Set(fasthttp.HeaderXForwardedHost, tc.host)
+
+			handler(mock.Ctx)
+
+			require.Equal(t, fasthttp.StatusOK, mock.Ctx.Response.StatusCode())
+			assert.Contains(t, string(mock.Ctx.Response.Body()), `data-passkeylogin="`+tc.expected+`"`)
 		})
 	}
 }
 
 func TestTemplatedFileOptionsOpenAPIData(t *testing.T) {
 	testCases := []struct {
-		name string
+		name     string
+		config   string
+		cookie   string
+		expected string
 	}{
-		{"ShouldReturnOpenAPIData"},
+		{"ShouldReturnOpenAPIData", "", "example_session", "example_session"},
+		{"ShouldReturnOpenAPIDataWithDefaultSessionCookieName", "", "", "authelia_session"},
+		{"ShouldReturnOpenAPIDataWithConfiguredSessionCookieName", "configured_session", "", "configured_session"},
+		{"ShouldReturnOpenAPIDataWithDomainSessionCookieName", "configured_session", "example_session", "example_session"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := NewTemplatedFileOptions(&schema.Configuration{})
+			opts := NewTemplatedFileOptions(&schema.Configuration{Session: schema.Session{SessionCookieCommon: schema.SessionCookieCommon{Name: tc.config}}})
 
-			data := opts.OpenAPIData("/", "/api", "example.com", "nonce123")
+			data := opts.OpenAPIData("/", "/api", "example.com", tc.cookie, "nonce123")
 
 			assert.Equal(t, "/", data.Base)
 			assert.Equal(t, "/api", data.BaseURL)
 			assert.Equal(t, "example.com", data.Domain)
+			assert.False(t, data.HealthVerbose)
 			assert.Equal(t, "nonce123", data.CSPNonce)
+			assert.Equal(t, "__Host-Http-"+tc.expected, data.Session)
+			assert.Equal(t, "__Secure-"+tc.expected+"_authz", data.SessionAuthz)
+			assert.Equal(t, "__Host-Http-"+tc.expected+"_ua", data.SessionBinding)
+			assert.Equal(t, "__Host-"+tc.expected+"_csrf", data.CSRFCookieName)
 		})
+	}
+}
+
+const (
+	assetsOpenAPIPath = "public_html/api/openapi.yml"
+	localOpenAPIPath  = "../../api/openapi.yml"
+)
+
+const tmplTestPortalIndex = `<!doctype html>
+<html lang="{{ .Language }}">
+    <head>
+        <meta property="csp-nonce" content="{{ .CSPNonce }}" />
+    </head>
+    <body data-theme="{{ .Theme }}" data-rememberme="{{ .RememberMe }}" data-passkeylogin="{{ .PasskeyLogin }}">
+        <div id="root"></div>
+    </body>
+</html>`
+
+var reTestCSPNonce = regexp.MustCompile(`'nonce-([a-zA-Z0-9]{32})'`)
+
+type ReadFileOpenAPI struct{}
+
+func (lfs *ReadFileOpenAPI) Open(name string) (fs.File, error) {
+	switch name {
+	case assetsOpenAPIPath:
+		return os.Open(localOpenAPIPath)
+	default:
+		return assets.Open(name)
+	}
+}
+
+func (lfs *ReadFileOpenAPI) ReadFile(name string) ([]byte, error) {
+	switch name {
+	case assetsOpenAPIPath:
+		return os.ReadFile(localOpenAPIPath)
+	default:
+		return assets.ReadFile(name)
+	}
+}
+
+type ReadFilePortalIndex struct{}
+
+func (lfs *ReadFilePortalIndex) Open(name string) (fs.File, error) {
+	return assets.Open(name)
+}
+
+func (lfs *ReadFilePortalIndex) ReadFile(name string) ([]byte, error) {
+	switch name {
+	case "public_html/index.html":
+		return []byte(tmplTestPortalIndex), nil
+	default:
+		return assets.ReadFile(name)
 	}
 }

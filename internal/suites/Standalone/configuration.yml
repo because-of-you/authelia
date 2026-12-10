@@ -18,7 +18,7 @@ server:
       verbose: true
       providers:
         - 'storage'
-        - 'session'
+        - 'cache'
         - 'user'
       cache: '0'
     authz:
@@ -30,6 +30,9 @@ server:
         implementation: 'ExtAuthz'
       forward-auth:
         implementation: 'ForwardAuth'
+      forward-auth-no-redirect:
+        implementation: 'ForwardAuth'
+        disable_access_denied_redirect: true
       forward-auth-attributes:
         implementation: 'ForwardAuth'
         headers:
@@ -71,7 +74,12 @@ telemetry:
     address: 'tcp://0.0.0.0:9959'
 
 log:
-  level: 'debug'
+  level: debug
+
+administration:
+  enabled: true
+  admin_group: "authelia-admin"
+  enable_user_management: true
 
 storage:
   encryption_key: 'a_not_so_secure_encryption_key'
@@ -115,11 +123,30 @@ session:
       remember_me: '1 year'
 
 authentication_backend:
+  password_change:
+    required_attribute: 'pwd_reset'
+    clear_attribute: 'pwd_reset'
   file:
     path: '/config/users.yml'
+    watch: true
     extra_attributes:
+      employee_type:
+        multi_valued: false
+        value_type: 'string'
       employee_id:
+        multi_valued: false
         value_type: 'integer'
+      employee_number:
+        multi_valued: false
+        value_type: 'integer'
+      test_flag:
+        multi_valued: false
+        value_type: 'boolean'
+      tags:
+        multi_valued: true
+        value_type: 'string'
+      pwd_reset:
+        value_type: 'boolean'
 
 definitions:
   user_attributes:

@@ -7,14 +7,18 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/valyala/fasthttp"
 	"go.uber.org/mock/gomock"
@@ -22,12 +26,228 @@ import (
 	"github.com/authelia/authelia/v4/internal/authentication"
 	"github.com/authelia/authelia/v4/internal/authorization"
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
+	"github.com/authelia/authelia/v4/internal/expression"
 	"github.com/authelia/authelia/v4/internal/middlewares"
 	"github.com/authelia/authelia/v4/internal/mocks"
 	"github.com/authelia/authelia/v4/internal/model"
 	"github.com/authelia/authelia/v4/internal/oidc"
 	"github.com/authelia/authelia/v4/internal/regulation"
+	"github.com/authelia/authelia/v4/internal/session"
 )
+
+func TestFirstFactorSuite(t *testing.T) {
+	suite.Run(t, new(FirstFactorSuite))
+	suite.Run(t, new(FirstFactorRedirectionSuite))
+	suite.Run(t, new(FirstFactorReauthenticateSuite))
+	suite.Run(t, new(FirstFactorReauthenticateRedirectionSuite))
+}
+
+func TestFirstFactorPasswordPOSTPasswordLength(t *testing.T) {
+	testCases := []struct {
+		Name     string
+		Password string
+		Setup    func(mock *mocks.MockAutheliaCtx, password string)
+		Message  string
+		Error    string
+	}{
+		{
+			Name:     "ShouldMarkIncorrectPassword",
+			Password: "hello",
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthDetailsAndBans(mock)
+
+				gomock.InOrder(
+					mock.UserProviderMock.EXPECT().CheckUserPassword(gomock.Eq(testValue), gomock.Eq(password)).Return(false, nil),
+					mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil),
+				)
+			},
+			Message: "Unsuccessful 1FA authentication attempt by user 'test'",
+			Error:   "",
+		},
+		{
+			Name:     "ShouldMarkPasswordTooLong",
+			Password: strings.Repeat("a", passwordMaxLength+1),
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthDetailsAndBans(mock)
+
+				mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil)
+			},
+			Message: "Unsuccessful 1FA authentication attempt by user 'test'",
+			Error:   "password exceeds the maximum length of 256 bytes",
+		},
+		{
+			Name:     "ShouldMarkPasswordTooLongMultiByte",
+			Password: strings.Repeat("é", passwordMaxLength/2) + "a",
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthDetailsAndBans(mock)
+
+				mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil)
+			},
+			Message: "Unsuccessful 1FA authentication attempt by user 'test'",
+			Error:   "password exceeds the maximum length of 256 bytes",
+		},
+		{
+			Name:     "ShouldCheckPasswordAtMaximumLengthMultiByte",
+			Password: strings.Repeat("é", passwordMaxLength/2),
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthDetailsAndBans(mock)
+
+				gomock.InOrder(
+					mock.UserProviderMock.EXPECT().CheckUserPassword(gomock.Eq(testValue), gomock.Eq(password)).Return(false, nil),
+					mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil),
+				)
+			},
+			Message: "Unsuccessful 1FA authentication attempt by user 'test'",
+			Error:   "",
+		},
+		{
+			Name:     "ShouldMarkPasswordTooLongUnknownUser",
+			Password: strings.Repeat("a", passwordMaxLength+1),
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				gomock.InOrder(
+					mock.UserProviderMock.EXPECT().GetDetails(gomock.Eq(testValue)).Return(nil, authentication.ErrUserNotFound),
+					mock.StorageMock.EXPECT().LoadBannedIP(gomock.Eq(mock.Ctx), gomock.Eq(model.NewIP(mock.Ctx.RemoteIP()))).Return(nil, nil),
+					mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, "", false))).Return(nil),
+				)
+			},
+			Message: "Error occurred getting details for user with username input 'test' which usually indicates they do not exist",
+			Error:   "user not found",
+		},
+		{
+			Name:     "ShouldMarkPasswordTooLongBannedUser",
+			Password: strings.Repeat("a", passwordMaxLength+1),
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				gomock.InOrder(
+					mock.UserProviderMock.EXPECT().GetDetails(gomock.Eq(testValue)).Return(&authentication.UserDetails{Username: testValue}, nil),
+					mock.StorageMock.EXPECT().LoadBannedIP(gomock.Eq(mock.Ctx), gomock.Eq(model.NewIP(mock.Ctx.RemoteIP()))).Return([]model.BannedIP{{ID: 1, IP: model.IP{IP: mock.Ctx.RemoteIP()}, Source: "regulation"}}, nil),
+					mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, true))).Return(nil),
+				)
+			},
+			Message: "Unsuccessful 1FA authentication attempt by user 'test' and they are banned until never expires",
+			Error:   "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			mock := mocks.NewMockAutheliaCtx(t)
+			defer mock.Close()
+
+			if tc.Setup != nil {
+				tc.Setup(mock, tc.Password)
+			}
+
+			body, err := json.Marshal(bodyFirstFactorRequest{Username: testValue, Password: tc.Password}) //nolint:gosec
+			require.NoError(t, err)
+
+			mock.Ctx.Request.SetBody(body)
+
+			delayer := &testDelayer{}
+
+			FirstFactorPasswordPOST(delayer)(mock.Ctx)
+
+			assert.Equal(t, fasthttp.StatusUnauthorized, mock.Ctx.Response.StatusCode())
+			assert.Equal(t, `{"status":"KO","code":"authentication_failed","message":"Authentication failed. Check your credentials."}`, string(mock.Ctx.Response.Body()))
+			assert.Equal(t, "application/json; charset=utf-8", string(mock.Ctx.Response.Header.ContentType()))
+			assert.True(t, delayer.delayed)
+			assert.False(t, delayer.successful)
+
+			AssertLogEntryMessageAndError(t, mock.Hook.LastEntry(), tc.Message, tc.Error)
+		})
+	}
+}
+
+func TestFirstFactorReauthenticatePOSTPasswordLength(t *testing.T) {
+	testCases := []struct {
+		Name     string
+		Password string
+		Setup    func(mock *mocks.MockAutheliaCtx, password string)
+		Error    string
+	}{
+		{
+			Name:     "ShouldMarkIncorrectPassword",
+			Password: "hello",
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthBans(mock)
+
+				gomock.InOrder(
+					mock.UserProviderMock.EXPECT().CheckUserPassword(gomock.Eq(testValue), gomock.Eq(password)).Return(false, nil),
+					mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil),
+				)
+			},
+			Error: "",
+		},
+		{
+			Name:     "ShouldMarkPasswordTooLong",
+			Password: strings.Repeat("a", passwordMaxLength+1),
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthBans(mock)
+
+				mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil)
+			},
+			Error: "password exceeds the maximum length of 256 bytes",
+		},
+		{
+			Name:     "ShouldMarkPasswordTooLongMultiByte",
+			Password: strings.Repeat("é", passwordMaxLength/2) + "a",
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthBans(mock)
+
+				mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil)
+			},
+			Error: "password exceeds the maximum length of 256 bytes",
+		},
+		{
+			Name:     "ShouldCheckPasswordAtMaximumLengthMultiByte",
+			Password: strings.Repeat("é", passwordMaxLength/2),
+			Setup: func(mock *mocks.MockAutheliaCtx, password string) {
+				expectFirstFactorLengthBans(mock)
+
+				gomock.InOrder(
+					mock.UserProviderMock.EXPECT().CheckUserPassword(gomock.Eq(testValue), gomock.Eq(password)).Return(false, nil),
+					mock.StorageMock.EXPECT().AppendAuthenticationLog(mock.Ctx, gomock.Eq(newFirstFactorLengthAttempt(mock, testValue, false))).Return(nil),
+				)
+			},
+			Error: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			mock := mocks.NewMockAutheliaCtx(t)
+			defer mock.Close()
+
+			userSession, err := mock.Ctx.GetSession()
+			require.NoError(t, err)
+
+			userSession.Username = testValue
+			userSession.SetOneFactorPasskey(mock.Ctx.GetClock().Now(), false, false, false, false)
+
+			require.NoError(t, mock.Ctx.SaveSession(&userSession))
+
+			if tc.Setup != nil {
+				tc.Setup(mock, tc.Password)
+			}
+
+			body, err := json.Marshal(bodyFirstFactorReauthenticateRequest{Password: tc.Password}) //nolint:gosec
+			require.NoError(t, err)
+
+			mock.Ctx.Request.SetBody(body)
+
+			delayer := &testDelayer{}
+
+			FirstFactorReauthenticatePOST(delayer)(mock.Ctx)
+
+			assert.Equal(t, fasthttp.StatusUnauthorized, mock.Ctx.Response.StatusCode())
+			assert.Equal(t, `{"status":"KO","code":"authentication_failed","message":"Authentication failed. Check your credentials."}`, string(mock.Ctx.Response.Body()))
+			assert.Equal(t, "application/json; charset=utf-8", string(mock.Ctx.Response.Header.ContentType()))
+			assert.True(t, delayer.delayed)
+			assert.False(t, delayer.successful)
+
+			AssertLogEntryMessageAndError(t, mock.Hook.LastEntry(), "Unsuccessful 1FA authentication attempt by user 'test'", tc.Error)
+		})
+	}
+}
 
 type FirstFactorSuite struct {
 	suite.Suite
@@ -47,7 +267,7 @@ func (s *FirstFactorSuite) TestShouldFailIfBodyIsNil() {
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Failed to parse 1FA request body", "unable to parse body: unexpected end of JSON input")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldFailIfBodyIsInBadFormat() {
@@ -57,7 +277,7 @@ func (s *FirstFactorSuite) TestShouldFailIfBodyIsInBadFormat() {
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Failed to parse 1FA request body", "unable to validate body: password: non zero value required")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldFailIfUserProviderCheckPasswordFail() {
@@ -101,7 +321,7 @@ func (s *FirstFactorSuite) TestShouldFailIfUserProviderCheckPasswordFail() {
 
 	s.mock.AssertLastLogMessage(s.T(), "Unsuccessful 1FA authentication attempt by user 'test'", "failed")
 
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldCheckAuthenticationIsNotMarkedWhenProviderCheckPasswordError() {
@@ -141,7 +361,7 @@ func (s *FirstFactorSuite) TestShouldCheckAuthenticationIsNotMarkedWhenProviderC
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Unsuccessful 1FA authentication attempt by user 'test'", "invalid credentials")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldCheckAuthenticationIsMarkedWhenInvalidCredentials() {
@@ -213,7 +433,7 @@ func (s *FirstFactorSuite) TestShouldFailIfUserProviderGetDetailsFail() {
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Error occurred getting details for user with username input 'test' which usually indicates they do not exist", "failed")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldFailIfUserProviderGetDetailsFailAndGetIPFail() {
@@ -242,7 +462,7 @@ func (s *FirstFactorSuite) TestShouldFailIfUserProviderGetDetailsFailAndGetIPFai
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Error occurred getting details for user with username input 'test' which usually indicates they do not exist", "failed")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldFailIfUserProviderGetDetailsFailAndGetIPBanned() {
@@ -282,7 +502,7 @@ func (s *FirstFactorSuite) TestShouldFailIfUserProviderGetDetailsFailAndGetIPBan
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Error occurred getting details for user with username input 'test' which usually indicates they do not exist", "failed")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorSuite) TestShouldNotFailIfAuthenticationMarkFail() {
@@ -320,6 +540,32 @@ func (s *FirstFactorSuite) TestShouldNotFailIfAuthenticationMarkFail() {
 
 	s.mock.AssertLastLogMessage(s.T(), "Failed to record 1FA authentication attempt", "failed")
 	s.mock.Assert200OK(s.T(), nil)
+}
+
+func (s *FirstFactorSuite) TestShouldNotWriteMetadataWhenAdministrationDisabled() {
+	s.expectFirstFactorMetadataSuccess(nil, false)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert200OK(s.T(), nil)
+}
+
+func (s *FirstFactorSuite) TestShouldWriteSignInDateWhenAdministrationEnabled() {
+	s.expectFirstFactorMetadataSuccess(nil, true)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert200OK(s.T(), nil)
+}
+
+func (s *FirstFactorSuite) TestShouldLogWhenMetadataWriteFails() {
+	s.expectFirstFactorMetadataSuccess(errors.New("metadata failed"), true)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert200OK(s.T(), nil)
+
+	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "failed to update user sign in date for user 'test'", map[string]any{"error": "metadata failed"})
 }
 
 func (s *FirstFactorSuite) TestShouldAuthenticateUserWithRememberMeChecked() {
@@ -366,8 +612,185 @@ func (s *FirstFactorSuite) TestShouldAuthenticateUserWithRememberMeChecked() {
 	assert.Equal(s.T(), testValue, userSession.Username)
 	assert.Equal(s.T(), true, userSession.KeepMeLoggedIn)
 	assert.Equal(s.T(), authentication.OneFactor, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
-	assert.Equal(s.T(), []string{"test@example.com"}, userSession.Emails)
-	assert.Equal(s.T(), []string{"dev", "admins"}, userSession.Groups)
+}
+
+func (s *FirstFactorSuite) TestShouldNotCarryAdminElevationIntoNewSession() {
+	previous, err := s.mock.Ctx.GetSession()
+	s.Require().NoError(err)
+
+	previous.Username = testValue
+	previous.SetOneFactorPassword(s.mock.Ctx.GetClock().Now(), false)
+	previous.SetTwoFactorTOTP(s.mock.Ctx.GetClock().Now())
+	previous.Elevations.User = &session.Elevation{ID: 1, RemoteIP: s.mock.Ctx.RemoteIP(), Expires: s.mock.Ctx.GetClock().Now().Add(10 * time.Minute)}
+	previous.Elevations.Admin = &session.Elevation{ID: 2, RemoteIP: s.mock.Ctx.RemoteIP(), Expires: s.mock.Ctx.GetClock().Now().Add(30 * time.Minute)}
+
+	s.Require().NoError(s.mock.Ctx.SaveSession(&previous))
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+		Return(true, nil)
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetails(gomock.Eq(testValue)).
+		Return(&authentication.UserDetails{
+			Username: testValue,
+			Emails:   []string{"test@example.com"},
+			Groups:   []string{"dev", "admins"},
+		}, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
+
+	s.mock.Ctx.Request.SetBodyString(`{"username":"test","password":"hello","keepMeLoggedIn":false}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.Equal(fasthttp.StatusOK, s.mock.Ctx.Response.StatusCode())
+	s.Equal(`{"status":"OK"}`, string(s.mock.Ctx.Response.Body()))
+
+	userSession, err := s.mock.Ctx.GetSession()
+	s.Require().NoError(err)
+
+	s.Equal(testValue, userSession.Username)
+	s.Equal(authentication.OneFactor, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
+	s.Nil(userSession.Elevations.Admin)
+	s.Nil(userSession.Elevations.User)
+}
+
+func (s *FirstFactorSuite) TestShouldHoldUserWhenTheBackendRequiresAPasswordChange() {
+	s.mock.UserProviderMock.
+		EXPECT().
+		CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+		Return(false, fmt.Errorf("%w: LDAP Result Code 49", authentication.ErrPasswordChangeRequired))
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetails(gomock.Eq(testValue)).
+		Return(&authentication.UserDetails{
+			Username: testValue,
+			Emails:   []string{"test@example.com"},
+			Groups:   []string{"dev", "admins"},
+		}, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq("test")).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	assert.Equal(s.T(), fasthttp.StatusOK, s.mock.Ctx.Response.StatusCode())
+
+	userSession, err := s.mock.Ctx.GetSession()
+	s.Assert().NoError(err)
+
+	assert.True(s.T(), userSession.IsPasswordChangeRequired())
+	assert.Equal(s.T(), authentication.NotAuthenticated, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
+}
+
+func (s *FirstFactorSuite) TestShouldFailWhenThePasswordChangeRequirementCannotBeDetermined() {
+	s.mock.Ctx.Providers.UserAttributeResolver = &expression.UserAttributes{}
+	s.mock.Ctx.Configuration.AuthenticationBackend.PasswordChange.RequiredAttribute = "pwd_reset"
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetailsExtended(gomock.Eq(testValue)).
+		Return(nil, fmt.Errorf("failed to mock the details"))
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.AssertLastLogMessage(s.T(), "Error occurred getting details for user with username input 'test' which usually indicates they do not exist", "failed to mock the details")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
+
+	userSession, err := s.mock.Ctx.GetSession()
+	s.Assert().NoError(err)
+
+	assert.False(s.T(), userSession.IsPasswordChangeRequired())
+	assert.Equal(s.T(), authentication.NotAuthenticated, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
+}
+
+func (s *FirstFactorSuite) TestShouldNotHoldUserWhenPasswordChangeIsDisabled() {
+	s.mock.Ctx.Configuration.AuthenticationBackend.PasswordChange.Disable = true
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+		Return(false, fmt.Errorf("%w: LDAP Result Code 49", authentication.ErrPasswordChangeRequired))
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetails(gomock.Eq(testValue)).
+		Return(&authentication.UserDetails{
+			Username: testValue,
+			Emails:   []string{"test@example.com"},
+			Groups:   []string{"dev", "admins"},
+		}, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq("test")).Return(nil, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	assert.Equal(s.T(), fasthttp.StatusUnauthorized, s.mock.Ctx.Response.StatusCode())
+
+	userSession, err := s.mock.Ctx.GetSession()
+	s.Assert().NoError(err)
+
+	assert.False(s.T(), userSession.IsPasswordChangeRequired())
 }
 
 func (s *FirstFactorSuite) TestShouldAuthenticateUserWithRememberMeUnchecked() {
@@ -415,8 +838,6 @@ func (s *FirstFactorSuite) TestShouldAuthenticateUserWithRememberMeUnchecked() {
 	assert.Equal(s.T(), testValue, userSession.Username)
 	assert.Equal(s.T(), false, userSession.KeepMeLoggedIn)
 	assert.Equal(s.T(), authentication.OneFactor, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
-	assert.Equal(s.T(), []string{"test@example.com"}, userSession.Emails)
-	assert.Equal(s.T(), []string{"dev", "admins"}, userSession.Groups)
 }
 
 func (s *FirstFactorSuite) TestShouldSaveUsernameFromAuthenticationBackendInSession() {
@@ -424,9 +845,6 @@ func (s *FirstFactorSuite) TestShouldSaveUsernameFromAuthenticationBackendInSess
 		EXPECT().
 		GetDetails(gomock.Eq(testValue)).
 		Return(&authentication.UserDetails{
-			// This is the name in authentication backend, in some setups the binding is
-			// case insensitive but the user ID in session must match the user in LDAP
-			// for the other modules of Authelia to be coherent.
 			Username: "Test",
 			Emails:   []string{"test@example.com"},
 			Groups:   []string{"dev", "admins"},
@@ -468,8 +886,138 @@ func (s *FirstFactorSuite) TestShouldSaveUsernameFromAuthenticationBackendInSess
 	assert.Equal(s.T(), "Test", userSession.Username)
 	assert.Equal(s.T(), true, userSession.KeepMeLoggedIn)
 	assert.Equal(s.T(), authentication.OneFactor, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
-	assert.Equal(s.T(), []string{"test@example.com"}, userSession.Emails)
-	assert.Equal(s.T(), []string{"dev", "admins"}, userSession.Groups)
+}
+
+func (s *FirstFactorSuite) TestShouldFailIfUserIsBanned() {
+	gomock.InOrder(
+		s.mock.UserProviderMock.
+			EXPECT().
+			GetDetails(gomock.Eq(testValue)).
+			Return(&authentication.UserDetails{Username: testValue}, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).
+			Return([]model.BannedIP{
+				{
+					ID:     1,
+					IP:     model.IP{IP: s.mock.Ctx.RemoteIP()},
+					Source: "regulation",
+				},
+			}, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			AppendAuthenticationLog(s.mock.Ctx, gomock.Eq(model.AuthenticationAttempt{
+				Username:   testValue,
+				Successful: false,
+				Banned:     true,
+				Time:       s.mock.Clock.Now(),
+				Type:       regulation.AuthType1FA,
+				RemoteIP:   model.NewNullIPFromString("0.0.0.0"),
+			})).
+			Return(nil),
+	)
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
+}
+
+func (s *FirstFactorSuite) TestShouldFailIfBanCheckFails() {
+	gomock.InOrder(
+		s.mock.UserProviderMock.
+			EXPECT().
+			GetDetails(gomock.Eq(testValue)).
+			Return(&authentication.UserDetails{Username: testValue}, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).
+			Return(nil, fmt.Errorf("failed to load banned ip")),
+	)
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.AssertLastLogMessage(s.T(), "Failed to perform 1FA authentication regulation for user 'test'", "failed to load banned ip")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
+}
+
+func (s *FirstFactorSuite) TestShouldSkipRegulationOnPoolDeadlineError() {
+	gomock.InOrder(
+		s.mock.UserProviderMock.
+			EXPECT().
+			GetDetails(gomock.Eq(testValue)).
+			Return(&authentication.UserDetails{Username: testValue}, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+		s.mock.UserProviderMock.
+			EXPECT().
+			CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+			Return(false, authentication.NewPoolCtxErr(context.DeadlineExceeded)),
+	)
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+
+	s.mock.AssertLastLogMessage(s.T(), "Unsuccessful 1FA authentication attempt by user 'test'", "context deadline exceeded")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
+}
+
+func (s *FirstFactorSuite) TestShouldFailIfSessionProviderUnavailableWithDelayer() {
+	gomock.InOrder(
+		s.mock.UserProviderMock.
+			EXPECT().
+			GetDetails(gomock.Eq(testValue)).
+			Return(&authentication.UserDetails{Username: testValue}, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+		s.mock.UserProviderMock.
+			EXPECT().
+			CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+			Return(true, nil),
+		s.mock.StorageMock.
+			EXPECT().
+			AppendAuthenticationLog(s.mock.Ctx, gomock.Eq(model.AuthenticationAttempt{
+				Username:   testValue,
+				Successful: true,
+				Banned:     false,
+				Time:       s.mock.Clock.Now(),
+				Type:       regulation.AuthType1FA,
+				RemoteIP:   model.NewNullIPFromString("0.0.0.0"),
+			})).
+			Return(nil),
+	)
+
+	s.mock.Ctx.Request.Header.Set("X-Original-URL", "https://auth.notexample.com")
+	s.mock.Ctx.Request.SetBodyString(`{
+		"username": "test",
+		"password": "hello"
+	}`)
+
+	FirstFactorPasswordPOST(middlewares.NewTimingAttackDelay(10, time.Millisecond))(s.mock.Ctx)
+
+	s.mock.AssertLastLogMessage(s.T(), "Failed to get session provider during 1FA attempt", "unable to retrieve session cookie domain provider: no configured session cookie domain matches the url 'https://auth.notexample.com'")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 type FirstFactorRedirectionSuite struct {
@@ -514,15 +1062,6 @@ func (s *FirstFactorRedirectionSuite) TearDownTest() {
 	s.mock.Close()
 }
 
-// When:
-//
-//	1/ the target url is unknown
-//	2/ two_factor is disabled (no policy is set to two_factor)
-//	3/ default_redirect_url is provided
-//
-// Then:
-//
-//	the user should be redirected to the default url.
 func (s *FirstFactorRedirectionSuite) TestShouldRedirectToDefaultURLWhenNoTargetURLProvidedAndTwoFactorDisabled() {
 	s.mock.StorageMock.
 		EXPECT().
@@ -543,15 +1082,6 @@ func (s *FirstFactorRedirectionSuite) TestShouldRedirectToDefaultURLWhenNoTarget
 	s.mock.Assert200OK(s.T(), &redirectResponse{Redirect: "https://www.example.com"})
 }
 
-// When:
-//
-//	1/ the target url is unsafe
-//	2/ two_factor is disabled (no policy is set to two_factor)
-//	3/ default_redirect_url is provided
-//
-// Then:
-//
-//	the user should be redirected to the default url.
 func (s *FirstFactorRedirectionSuite) TestShouldRedirectToDefaultURLWhenURLIsUnsafeAndTwoFactorDisabled() {
 	s.mock.StorageMock.
 		EXPECT().
@@ -574,13 +1104,6 @@ func (s *FirstFactorRedirectionSuite) TestShouldRedirectToDefaultURLWhenURLIsUns
 	s.mock.Assert200OK(s.T(), &redirectResponse{Redirect: "https://www.example.com"})
 }
 
-// When:
-//
-//	1/ two_factor is enabled (default policy)
-//
-// Then:
-//
-//	the user should receive 200 without redirection URL.
 func (s *FirstFactorRedirectionSuite) TestShouldReply200WhenNoTargetURLProvidedAndTwoFactorEnabled() {
 	s.mock.StorageMock.
 		EXPECT().
@@ -607,13 +1130,6 @@ func (s *FirstFactorRedirectionSuite) TestShouldReply200WhenNoTargetURLProvidedA
 	s.mock.Assert200OK(s.T(), nil)
 }
 
-// When:
-//
-//	1/ two_factor is enabled (some rule)
-//
-// Then:
-//
-//	the user should receive 200 without redirection URL.
 func (s *FirstFactorRedirectionSuite) TestShouldReply200WhenUnsafeTargetURLProvidedAndTwoFactorEnabled() {
 	s.mock.StorageMock.
 		EXPECT().
@@ -637,6 +1153,7 @@ func (s *FirstFactorRedirectionSuite) TestShouldReply200WhenUnsafeTargetURLProvi
 				},
 			},
 		}})
+
 	s.mock.Ctx.Request.SetBodyString(`{
 		"username": "test",
 		"password": "hello",
@@ -672,17 +1189,19 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyWhenBadTargetURL() {
 		"targetURL": "#https://23kjnm412jk3"
 	}`)
 
-	s.mock.StorageMock.
-		EXPECT().
-		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil)
+	gomock.InOrder(
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil),
 
-	s.mock.StorageMock.
-		EXPECT().
-		LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil)
+		s.mock.StorageMock.
+			EXPECT().
+			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert200KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorRedirectionSuite) TestShouldReplyTwoFactorOK() {
@@ -835,7 +1354,7 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectCantParseUUID(
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert200KO(s.T(), messageAuthenticationFailed)
 	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "Error occurred parsing the consent session flow id", map[string]any{"error": "invalid UUID length: 55", "flow": "openid_connect", "flow_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaa-9107-4067-8d31-407ca59eb69c", "subflow": ""})
 }
 
@@ -870,6 +1389,7 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectCantGetConsent
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
 			Return(nil, fmt.Errorf("failed to obtain")),
@@ -877,7 +1397,7 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectCantGetConsent
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert200KO(s.T(), messageAuthenticationFailed)
 	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "Error occurred loading the consent session", map[string]any{"error": "failed to obtain", "flow": "openid_connect", "flow_id": "d1ba0ad8-9107-4067-8d31-407ca59eb69c", "subflow": ""})
 }
 
@@ -912,14 +1432,15 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectConsentSession
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
-			Return(&model.OAuth2ConsentSession{RespondedAt: sql.NullTime{Valid: true, Time: time.Now().Add(-time.Minute)}}, nil),
+			Return(&model.OAuth2ConsentSession{Binding: mocks.UserAgentBindingDigest, RespondedAt: sql.NullTime{Valid: true, Time: time.Now().Add(-time.Minute)}}, nil),
 	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert200KO(s.T(), messageAuthenticationFailed)
 	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "Failed to process consent session as it has already been responded to", map[string]any{"flow": "openid_connect", "flow_id": "d1ba0ad8-9107-4067-8d31-407ca59eb69c", "subflow": ""})
 }
 
@@ -957,14 +1478,15 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectCantGetClient(
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
-			Return(&model.OAuth2ConsentSession{ClientID: "abc"}, nil),
+			Return(&model.OAuth2ConsentSession{Binding: mocks.UserAgentBindingDigest, ClientID: "abc"}, nil),
 	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert200KO(s.T(), messageAuthenticationFailed)
 	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "Error occurred loading the client for the consent session", map[string]any{"error": "invalid_client", "client_id": "abc", "flow": "openid_connect", "flow_id": "d1ba0ad8-9107-4067-8d31-407ca59eb69c", "subflow": ""})
 }
 
@@ -1018,9 +1540,10 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectFormRequiresLo
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
-			Return(&model.OAuth2ConsentSession{ClientID: "abc", Form: form.Encode()}, nil),
+			Return(&model.OAuth2ConsentSession{Binding: mocks.UserAgentBindingDigest, ClientID: "abc", Form: form.Encode()}, nil),
 	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
@@ -1074,14 +1597,15 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectFormRequiresLo
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
-			Return(&model.OAuth2ConsentSession{ClientID: "abc", Form: "1238y12978y189gb128g1287g12807g128702g38172%1"}, nil),
+			Return(&model.OAuth2ConsentSession{Binding: mocks.UserAgentBindingDigest, ClientID: "abc", Form: "1238y12978y189gb128g1287g12807g128702g38172%1"}, nil),
 	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert200KO(s.T(), messageAuthenticationFailed)
 	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "Error occurred getting the original form from the consent session", map[string]any{"error": "invalid URL escape \"%1\"", "client_id": "abc", "flow": "openid_connect", "flow_id": "d1ba0ad8-9107-4067-8d31-407ca59eb69c", "subflow": "", "username": "test"})
 }
 
@@ -1132,9 +1656,10 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectNeeds2FA() {
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
-			Return(&model.OAuth2ConsentSession{ClientID: "abc", Form: ""}, nil),
+			Return(&model.OAuth2ConsentSession{Binding: mocks.UserAgentBindingDigest, ClientID: "abc", Form: ""}, nil),
 	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
@@ -1190,14 +1715,15 @@ func (s *FirstFactorRedirectionSuite) TestShouldReplyOpenIDConnectNeeds1FA() {
 		s.mock.StorageMock.
 			EXPECT().
 			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+
 		s.mock.StorageMock.EXPECT().
 			LoadOAuth2ConsentSessionByChallengeID(gomock.Eq(s.mock.Ctx), gomock.Eq(uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")))).
-			Return(&model.OAuth2ConsentSession{ClientID: "abc", Form: "grant_type=authorization_code"}, nil),
+			Return(&model.OAuth2ConsentSession{Binding: mocks.UserAgentBindingDigest, ChallengeID: uuid.Must(uuid.Parse("d1ba0ad8-9107-4067-8d31-407ca59eb69c")), ClientID: "abc", Form: "grant_type=authorization_code"}, nil),
 	)
 
 	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert200OK(s.T(), &redirectResponse{Redirect: "https://login.example.com:8080/api/oidc/authorization?consent_id=d1ba0ad8-9107-4067-8d31-407ca59eb69c&grant_type=authorization_code"})
+	s.mock.Assert200OK(s.T(), &redirectResponse{Redirect: "https://login.example.com:8080/api/oidc/authorization?client_id=abc&consent_id=d1ba0ad8-9107-4067-8d31-407ca59eb69c"})
 }
 
 type FirstFactorReauthenticateSuite struct {
@@ -1213,9 +1739,11 @@ func (s *FirstFactorReauthenticateSuite) SetupTest() {
 
 	s.Require().NoError(err)
 
-	session.SetOneFactorPasskey(s.mock.Ctx.Providers.Clock.Now(), &authentication.UserDetails{Username: testValue}, false, false, false, false)
+	session.Username = testValue
 
-	s.Require().NoError(s.mock.Ctx.SaveSession(session))
+	session.SetOneFactorPasskey(s.mock.Ctx.GetClock().Now(), false, false, false, false)
+
+	s.Require().NoError(s.mock.Ctx.SaveSession(&session))
 }
 
 func (s *FirstFactorReauthenticateSuite) TearDownTest() {
@@ -1238,7 +1766,7 @@ func (s *FirstFactorReauthenticateSuite) TestShouldFailIfBodyIsNil() {
 	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Failed to parse 1FA request body", "unable to parse body: unexpected end of JSON input")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorReauthenticateSuite) TestShouldFailIfBodyIsInBadFormat() {
@@ -1248,7 +1776,7 @@ func (s *FirstFactorReauthenticateSuite) TestShouldFailIfBodyIsInBadFormat() {
 	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Failed to parse 1FA request body", "unable to validate body: password: non zero value required")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorReauthenticateSuite) TestShouldFailIfUserProviderCheckPasswordFail() {
@@ -1277,7 +1805,7 @@ func (s *FirstFactorReauthenticateSuite) TestShouldFailIfUserProviderCheckPasswo
 
 	s.mock.AssertLastLogMessage(s.T(), "Unsuccessful 1FA authentication attempt by user 'test'", "failed")
 
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorReauthenticateSuite) TestShouldCheckAuthenticationIsNotMarkedWhenProviderCheckPasswordError() {
@@ -1370,7 +1898,7 @@ func (s *FirstFactorReauthenticateSuite) TestShouldCheckBannedUser() {
 
 	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
 
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorReauthenticateSuite) TestShouldCheckAuthenticationIsMarkedWhenInvalidCredentials() {
@@ -1423,7 +1951,7 @@ func (s *FirstFactorReauthenticateSuite) TestShouldFailIfUserProviderGetDetailsF
 	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
 
 	s.mock.AssertLastLogMessage(s.T(), "Could not obtain profile details during 1FA authentication for user 'test'", "failed")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 func (s *FirstFactorReauthenticateSuite) TestShouldNotFailIfAuthenticationMarkFail() {
@@ -1458,6 +1986,32 @@ func (s *FirstFactorReauthenticateSuite) TestShouldNotFailIfAuthenticationMarkFa
 	s.mock.Assert200OK(s.T(), nil)
 }
 
+func (s *FirstFactorReauthenticateSuite) TestShouldNotWriteMetadataWhenAdministrationDisabled() {
+	s.expectReauthenticateMetadataSuccess(nil, false)
+
+	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert200OK(s.T(), nil)
+}
+
+func (s *FirstFactorReauthenticateSuite) TestShouldWriteSignInDateWhenAdministrationEnabled() {
+	s.expectReauthenticateMetadataSuccess(nil, true)
+
+	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert200OK(s.T(), nil)
+}
+
+func (s *FirstFactorReauthenticateSuite) TestShouldLogWhenMetadataWriteFails() {
+	s.expectReauthenticateMetadataSuccess(errors.New("metadata failed"), true)
+
+	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
+
+	s.mock.Assert200OK(s.T(), nil)
+
+	s.mock.AssertLogEntryAdvanced(s.T(), 0, logrus.ErrorLevel, "failed to update user sign in date for user 'test'", map[string]any{"error": "metadata failed"})
+}
+
 func (s *FirstFactorReauthenticateSuite) TestShouldSaveUsernameFromAuthenticationBackendInSession() {
 	s.ExpectNoBans()
 
@@ -1470,9 +2024,6 @@ func (s *FirstFactorReauthenticateSuite) TestShouldSaveUsernameFromAuthenticatio
 		EXPECT().
 		GetDetails(gomock.Eq(testValue)).
 		Return(&authentication.UserDetails{
-			// This is the name in authentication backend, in some setups the binding is
-			// case insensitive but the user ID in session must match the user in LDAP
-			// for the other modules of Authelia to be coherent.
 			Username: "Test",
 			Emails:   []string{"test@example.com"},
 			Groups:   []string{"dev", "admins"},
@@ -1497,8 +2048,64 @@ func (s *FirstFactorReauthenticateSuite) TestShouldSaveUsernameFromAuthenticatio
 	assert.Equal(s.T(), "test", userSession.Username)
 	assert.Equal(s.T(), false, userSession.KeepMeLoggedIn)
 	assert.Equal(s.T(), authentication.OneFactor, userSession.AuthenticationLevel(s.mock.Ctx.Configuration.WebAuthn.EnablePasskey2FA))
-	assert.Equal(s.T(), []string{"test@example.com"}, userSession.Emails)
-	assert.Equal(s.T(), []string{"dev", "admins"}, userSession.Groups)
+}
+
+func (s *FirstFactorReauthenticateSuite) TestShouldKeepAdminElevationWhenRegeneratingSession() {
+	previous, err := s.mock.Ctx.GetSession()
+	s.Require().NoError(err)
+
+	previous.Elevations.Admin = &session.Elevation{ID: 2, RemoteIP: s.mock.Ctx.RemoteIP(), Expires: s.mock.Ctx.GetClock().Now().Add(30 * time.Minute).Truncate(time.Second)}
+
+	s.Require().NoError(s.mock.Ctx.SaveSession(&previous))
+
+	before := string(s.mock.Ctx.Response.Header.PeekCookie(session.SessionCookieName("authelia_session")))
+
+	s.Require().NotEmpty(before)
+
+	s.ExpectNoBans()
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+		Return(true, nil)
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetails(gomock.Eq(testValue)).
+		Return(&authentication.UserDetails{Username: testValue}, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
+
+	s.mock.Ctx.Request.SetBodyString(`{"password":"hello"}`)
+
+	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
+
+	s.Equal(fasthttp.StatusOK, s.mock.Ctx.Response.StatusCode())
+	s.NotEqual(before, string(s.mock.Ctx.Response.Header.PeekCookie(session.SessionCookieName("authelia_session"))))
+
+	userSession, err := s.mock.Ctx.GetSession()
+	s.Require().NoError(err)
+
+	s.Equal(previous.Elevations.Admin, userSession.Elevations.Admin)
+}
+
+func (s *FirstFactorReauthenticateSuite) TestShouldFailIfBanCheckFails() {
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).
+		Return(nil, fmt.Errorf("failed to load banned ip"))
+
+	s.mock.Ctx.Request.SetBodyString(`{
+		"password": "hello"
+	}`)
+
+	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
+
+	s.mock.AssertLastLogMessage(s.T(), "Failed to perform 1FA authentication regulation for user 'test'", "failed to load banned ip")
+	s.mock.Assert401KO(s.T(), messageAuthenticationFailed)
 }
 
 type FirstFactorReauthenticateRedirectionSuite struct {
@@ -1514,9 +2121,11 @@ func (s *FirstFactorReauthenticateRedirectionSuite) SetupTest() {
 
 	s.Require().NoError(err)
 
-	session.SetOneFactorPasskey(s.mock.Ctx.Providers.Clock.Now(), &authentication.UserDetails{Username: testValue}, false, false, false, false)
+	session.Username = testValue
 
-	s.Require().NoError(s.mock.Ctx.SaveSession(session))
+	session.SetOneFactorPasskey(s.mock.Ctx.GetClock().Now(), false, false, false, false)
+
+	s.Require().NoError(s.mock.Ctx.SaveSession(&session))
 
 	s.mock.Ctx.Configuration.Session.Cookies[0].DefaultRedirectionURL = &url.URL{Scheme: "https", Host: "default.local"}
 	s.mock.Ctx.Configuration.AccessControl.DefaultPolicy = testBypass
@@ -1562,15 +2171,6 @@ func (s *FirstFactorReauthenticateRedirectionSuite) TearDownTest() {
 	s.mock.Close()
 }
 
-// When:
-//
-//	1/ the target url is unknown
-//	2/ two_factor is disabled (no policy is set to two_factor)
-//	3/ default_redirect_url is provided
-//
-// Then:
-//
-//	the user should be redirected to the default url.
 func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldRedirectToDefaultURLWhenNoTargetURLProvidedAndTwoFactorDisabled() {
 	s.mock.Ctx.Request.SetBodyString(`{
 		"password": "hello"
@@ -1580,15 +2180,6 @@ func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldRedirectToDefaultU
 	s.mock.Assert200OK(s.T(), &redirectResponse{Redirect: "https://www.example.com"})
 }
 
-// When:
-//
-//	1/ the target url is unsafe
-//	2/ two_factor is disabled (no policy is set to two_factor)
-//	3/ default_redirect_url is provided
-//
-// Then:
-//
-//	the user should be redirected to the default url.
 func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldRedirectToDefaultURLWhenURLIsUnsafeAndTwoFactorDisabled() {
 	s.mock.Ctx.Request.SetBodyString(`{
 		"password": "hello",
@@ -1600,13 +2191,6 @@ func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldRedirectToDefaultU
 	s.mock.Assert200OK(s.T(), &redirectResponse{Redirect: "https://www.example.com"})
 }
 
-// When:
-//
-//	1/ two_factor is enabled (default policy)
-//
-// Then:
-//
-//	the user should receive 200 without redirection URL.
 func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldReply200WhenNoTargetURLProvidedAndTwoFactorEnabled() {
 	s.mock.Ctx.Providers.Authorizer = authorization.NewAuthorizer(&schema.Configuration{
 		AccessControl: schema.AccessControl{
@@ -1622,13 +2206,6 @@ func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldReply200WhenNoTarg
 	s.mock.Assert200OK(s.T(), nil)
 }
 
-// When:
-//
-//	1/ two_factor is enabled (some rule)
-//
-// Then:
-//
-//	the user should receive 200 without redirection URL.
 func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldReply200WhenUnsafeTargetURLProvidedAndTwoFactorEnabled() {
 	s.mock.Ctx.Providers.Authorizer = authorization.NewAuthorizer(&schema.Configuration{
 		AccessControl: schema.AccessControl{
@@ -1653,157 +2230,94 @@ func (s *FirstFactorReauthenticateRedirectionSuite) TestShouldReply200WhenUnsafe
 	s.mock.Assert200OK(s.T(), nil)
 }
 
-func (s *FirstFactorSuite) TestShouldFailIfUserIsBanned() {
-	gomock.InOrder(
-		s.mock.UserProviderMock.
-			EXPECT().
-			GetDetails(gomock.Eq(testValue)).
-			Return(&authentication.UserDetails{Username: testValue}, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).
-			Return([]model.BannedIP{
-				{
-					ID:     1,
-					IP:     model.IP{IP: s.mock.Ctx.RemoteIP()},
-					Source: "regulation",
-				},
-			}, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			AppendAuthenticationLog(s.mock.Ctx, gomock.Eq(model.AuthenticationAttempt{
-				Username:   testValue,
-				Successful: false,
-				Banned:     true,
-				Time:       s.mock.Clock.Now(),
-				Type:       regulation.AuthType1FA,
-				RemoteIP:   model.NewNullIPFromString("0.0.0.0"),
-			})).
-			Return(nil),
-	)
+func (s *FirstFactorSuite) expectFirstFactorMetadataSuccess(metadataErr error, enabled bool) {
+	s.mock.Ctx.Configuration.Administration.Enabled = enabled
 
-	s.mock.Ctx.Request.SetBodyString(`{
-		"username": "test",
-		"password": "hello"
-	}`)
+	s.mock.UserProviderMock.
+		EXPECT().
+		CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+		Return(true, nil)
 
-	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetails(gomock.Eq(testValue)).
+		Return(&authentication.UserDetails{Username: testValue, Emails: []string{"test@example.com"}}, nil)
 
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
-}
-
-func (s *FirstFactorSuite) TestShouldFailIfBanCheckFails() {
-	gomock.InOrder(
-		s.mock.UserProviderMock.
-			EXPECT().
-			GetDetails(gomock.Eq(testValue)).
-			Return(&authentication.UserDetails{Username: testValue}, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).
-			Return(nil, fmt.Errorf("failed to load banned ip")),
-	)
-
-	s.mock.Ctx.Request.SetBodyString(`{
-		"username": "test",
-		"password": "hello"
-	}`)
-
-	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
-
-	s.mock.AssertLastLogMessage(s.T(), "Failed to perform 1FA authentication regulation for user 'test'", "failed to load banned ip")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
-}
-
-func (s *FirstFactorSuite) TestShouldSkipRegulationOnPoolDeadlineError() {
-	gomock.InOrder(
-		s.mock.UserProviderMock.
-			EXPECT().
-			GetDetails(gomock.Eq(testValue)).
-			Return(&authentication.UserDetails{Username: testValue}, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
-		s.mock.UserProviderMock.
-			EXPECT().
-			CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
-			Return(false, authentication.NewPoolCtxErr(context.DeadlineExceeded)),
-	)
-
-	s.mock.Ctx.Request.SetBodyString(`{
-		"username": "test",
-		"password": "hello"
-	}`)
-
-	FirstFactorPasswordPOST(nil)(s.mock.Ctx)
-
-	s.mock.AssertLastLogMessage(s.T(), "Unsuccessful 1FA authentication attempt by user 'test'", "context deadline exceeded")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
-}
-
-func (s *FirstFactorSuite) TestShouldFailIfSessionProviderUnavailableWithDelayer() {
-	gomock.InOrder(
-		s.mock.UserProviderMock.
-			EXPECT().
-			GetDetails(gomock.Eq(testValue)).
-			Return(&authentication.UserDetails{Username: testValue}, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
-		s.mock.UserProviderMock.
-			EXPECT().
-			CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
-			Return(true, nil),
-		s.mock.StorageMock.
-			EXPECT().
-			AppendAuthenticationLog(s.mock.Ctx, gomock.Eq(model.AuthenticationAttempt{
-				Username:   testValue,
-				Successful: true,
-				Banned:     false,
-				Time:       s.mock.Clock.Now(),
-				Type:       regulation.AuthType1FA,
-				RemoteIP:   model.NewNullIPFromString("0.0.0.0"),
-			})).
-			Return(nil),
-	)
-
-	s.mock.Ctx.Request.Header.Set("X-Original-URL", "https://auth.notexample.com")
-	s.mock.Ctx.Request.SetBodyString(`{
-		"username": "test",
-		"password": "hello"
-	}`)
-
-	FirstFactorPasswordPOST(middlewares.NewTimingAttackDelay(10, time.Millisecond))(s.mock.Ctx)
-
-	s.mock.AssertLastLogMessage(s.T(), "Failed to get session provider during 1FA attempt", "unable to retrieve session cookie domain provider: no configured session cookie domain matches the url 'https://auth.notexample.com'")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
-}
-
-func (s *FirstFactorReauthenticateSuite) TestShouldFailIfBanCheckFails() {
 	s.mock.StorageMock.
 		EXPECT().
-		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).
-		Return(nil, fmt.Errorf("failed to load banned ip"))
+		LoadBannedIP(gomock.Eq(s.mock.Ctx), gomock.Eq(model.NewIP(s.mock.Ctx.RemoteIP()))).Return(nil, nil)
 
-	s.mock.Ctx.Request.SetBodyString(`{
-		"password": "hello"
-	}`)
+	s.mock.StorageMock.
+		EXPECT().
+		LoadBannedUser(gomock.Eq(s.mock.Ctx), gomock.Eq(testValue)).Return(nil, nil)
 
-	FirstFactorReauthenticatePOST(nil)(s.mock.Ctx)
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
 
-	s.mock.AssertLastLogMessage(s.T(), "Failed to perform 1FA authentication regulation for user 'test'", "failed to load banned ip")
-	s.mock.Assert401KO(s.T(), "Authentication failed. Check your credentials.")
+	if enabled {
+		s.mock.StorageMock.
+			EXPECT().
+			UpdateUserSignInDateByUsername(s.mock.Ctx, gomock.Eq(testValue), gomock.Any()).
+			Return(metadataErr)
+	}
+
+	s.mock.Ctx.Request.SetBodyString(`{"username":"test","password":"hello","keepMeLoggedIn":false}`)
 }
 
-func TestFirstFactorSuite(t *testing.T) {
-	suite.Run(t, new(FirstFactorSuite))
-	suite.Run(t, new(FirstFactorRedirectionSuite))
-	suite.Run(t, new(FirstFactorReauthenticateSuite))
-	suite.Run(t, new(FirstFactorReauthenticateRedirectionSuite))
+func (s *FirstFactorReauthenticateSuite) expectReauthenticateMetadataSuccess(metadataErr error, enabled bool) {
+	s.mock.Ctx.Configuration.Administration.Enabled = enabled
+
+	s.ExpectNoBans()
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		CheckUserPassword(gomock.Eq(testValue), gomock.Eq("hello")).
+		Return(true, nil)
+
+	s.mock.UserProviderMock.
+		EXPECT().
+		GetDetails(gomock.Eq(testValue)).
+		Return(&authentication.UserDetails{Username: testValue, Emails: []string{"test@example.com"}}, nil)
+
+	s.mock.StorageMock.
+		EXPECT().
+		AppendAuthenticationLog(s.mock.Ctx, gomock.Any()).
+		Return(nil)
+
+	if enabled {
+		s.mock.StorageMock.
+			EXPECT().
+			UpdateUserSignInDateByUsername(s.mock.Ctx, gomock.Eq(testValue), gomock.Any()).
+			Return(metadataErr)
+	}
+
+	s.mock.Ctx.Request.SetBodyString(`{"password":"hello"}`)
+}
+
+func expectFirstFactorLengthDetailsAndBans(mock *mocks.MockAutheliaCtx) {
+	gomock.InOrder(
+		mock.UserProviderMock.EXPECT().GetDetails(gomock.Eq(testValue)).Return(&authentication.UserDetails{Username: testValue}, nil),
+		mock.StorageMock.EXPECT().LoadBannedIP(gomock.Eq(mock.Ctx), gomock.Eq(model.NewIP(mock.Ctx.RemoteIP()))).Return(nil, nil),
+		mock.StorageMock.EXPECT().LoadBannedUser(gomock.Eq(mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+	)
+}
+
+func expectFirstFactorLengthBans(mock *mocks.MockAutheliaCtx) {
+	gomock.InOrder(
+		mock.StorageMock.EXPECT().LoadBannedIP(gomock.Eq(mock.Ctx), gomock.Eq(model.NewIP(mock.Ctx.RemoteIP()))).Return(nil, nil),
+		mock.StorageMock.EXPECT().LoadBannedUser(gomock.Eq(mock.Ctx), gomock.Eq(testValue)).Return(nil, nil),
+	)
+}
+
+func newFirstFactorLengthAttempt(mock *mocks.MockAutheliaCtx, username string, banned bool) model.AuthenticationAttempt {
+	return model.AuthenticationAttempt{
+		Username:   username,
+		Successful: false,
+		Banned:     banned,
+		Time:       mock.Clock.Now(),
+		Type:       regulation.AuthType1FA,
+		RemoteIP:   model.NewNullIPFromString("0.0.0.0"),
+	}
 }

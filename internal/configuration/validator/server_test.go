@@ -6,6 +6,7 @@ package validator
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -55,6 +56,9 @@ func TestShouldSetDefaultConfigRateLimits(t *testing.T) {
 					ResetPassword: schema.IdentityValidationResetPassword{
 						JWTSecret: "dfgdfgdzfgdgdfgdfg",
 					},
+					ElevatedSession: schema.IdentityValidationElevatedSession{
+						Characters: 8,
+					},
 				},
 			},
 			expected: schema.ServerEndpointRateLimits{
@@ -88,6 +92,13 @@ func TestShouldSetDefaultConfigRateLimits(t *testing.T) {
 					},
 				},
 				SecondFactorDuo: schema.ServerEndpointRateLimit{
+					IPv6Mask: 64,
+					Buckets: []schema.ServerEndpointRateLimitBucket{
+						{Period: 1 * time.Minute, Requests: 10},
+						{Period: 2 * time.Minute, Requests: 15},
+					},
+				},
+				SecondFactorRecoveryCode: schema.ServerEndpointRateLimit{
 					IPv6Mask: 64,
 					Buckets: []schema.ServerEndpointRateLimitBucket{
 						{Period: 1 * time.Minute, Requests: 10},
@@ -160,6 +171,30 @@ func TestShouldSetDefaultConfigRateLimits(t *testing.T) {
 						{Period: 2 * time.Minute, Requests: 40},
 						{Period: 10 * time.Minute, Requests: 50},
 						{Period: time.Hour, Requests: 100},
+					},
+				},
+				ExternalIdentityStart: schema.ServerEndpointRateLimit{
+					IPv6Mask: 64,
+					Buckets: []schema.ServerEndpointRateLimitBucket{
+						{Period: 1 * time.Minute, Requests: 10},
+						{Period: 10 * time.Minute, Requests: 30},
+						{Period: time.Hour, Requests: 60},
+					},
+				},
+				ExternalIdentityCallback: schema.ServerEndpointRateLimit{
+					IPv6Mask: 64,
+					Buckets: []schema.ServerEndpointRateLimitBucket{
+						{Period: 1 * time.Minute, Requests: 10},
+						{Period: 10 * time.Minute, Requests: 30},
+						{Period: time.Hour, Requests: 60},
+					},
+				},
+				OpenIDConnectUserCode: schema.ServerEndpointRateLimit{
+					IPv6Mask: 64,
+					Buckets: []schema.ServerEndpointRateLimitBucket{
+						{Period: 1 * time.Minute, Requests: 5},
+						{Period: 10 * time.Minute, Requests: 10},
+						{Period: time.Hour, Requests: 20},
 					},
 				},
 			},
@@ -267,6 +302,9 @@ func TestValidateRateLimitIPv6Mask(t *testing.T) {
 		{"second_factor_duo", func(limits *schema.ServerEndpointRateLimits) *schema.ServerEndpointRateLimit {
 			return &limits.SecondFactorDuo
 		}},
+		{"second_factor_recovery_code", func(limits *schema.ServerEndpointRateLimits) *schema.ServerEndpointRateLimit {
+			return &limits.SecondFactorRecoveryCode
+		}},
 		{"second_factor_password", func(limits *schema.ServerEndpointRateLimits) *schema.ServerEndpointRateLimit {
 			return &limits.SecondFactorPassword
 		}},
@@ -293,6 +331,9 @@ func TestValidateRateLimitIPv6Mask(t *testing.T) {
 		}},
 		{"openid_connect_revocation", func(limits *schema.ServerEndpointRateLimits) *schema.ServerEndpointRateLimit {
 			return &limits.OpenIDConnectRevocation
+		}},
+		{"openid_connect_user_code", func(limits *schema.ServerEndpointRateLimits) *schema.ServerEndpointRateLimit {
+			return &limits.OpenIDConnectUserCode
 		}},
 	}
 
@@ -779,6 +820,29 @@ func TestServerAuthzEndpointErrors(t *testing.T) {
 			[]string{},
 		},
 		{
+			"ShouldRaiseErrorOnUndefinedURIParser",
+			map[string]schema.ServerEndpointsAuthz{
+				"forward-auth": {Implementation: "ForwardAuth", URIParser: "nope"},
+			},
+			[]string{
+				"server: endpoints: authz: forward-auth: option 'uri_parser' must be the name of a uri parser definition but it's configured as 'nope'",
+			},
+		},
+		{
+			"ShouldAllowDefaultURIParserWithoutDefinition",
+			map[string]schema.ServerEndpointsAuthz{
+				"forward-auth": {Implementation: "ForwardAuth", URIParser: "default"},
+			},
+			nil,
+		},
+		{
+			"ShouldAllowDefinedURIParserOnLegacy",
+			map[string]schema.ServerEndpointsAuthz{
+				"legacy": {Implementation: "Legacy", URIParser: "custom"},
+			},
+			nil,
+		},
+		{
 			"ShouldErrorOnInvalidChars",
 			map[string]schema.ServerEndpointsAuthz{
 				"/abc":  {Implementation: "ForwardAuth"},
@@ -839,6 +903,7 @@ func TestServerAuthzEndpointErrors(t *testing.T) {
 
 			config := newDefaultConfig()
 
+			config.Definitions.URIParsers = map[string]schema.URIParser{"custom": {}}
 			config.Server.Endpoints.Authz = tc.have
 
 			ValidateServerEndpoints(&config, validator)
@@ -879,6 +944,7 @@ func TestServerAuthzEndpointDefaults(t *testing.T) {
 				"example": {
 					Implementation: "ForwardAuth",
 					Headers:        schema.DefaultServerConfiguration.Endpoints.Authz[schema.AuthzEndpointNameForwardAuth].Headers,
+					URIParser:      schema.DefinitionURIParserDefault,
 					AuthnStrategies: []schema.ServerEndpointsAuthzAuthnStrategy{
 						{
 							Name:    "HeaderAuthorization",
@@ -898,6 +964,7 @@ func TestServerAuthzEndpointDefaults(t *testing.T) {
 				"example": {
 					Implementation: "ForwardAuth",
 					Headers:        schema.DefaultServerConfiguration.Endpoints.Authz[schema.AuthzEndpointNameForwardAuth].Headers,
+					URIParser:      schema.DefinitionURIParserDefault,
 					AuthnStrategies: []schema.ServerEndpointsAuthzAuthnStrategy{
 						{
 							Name:    "HeaderAuthorization",
@@ -1139,7 +1206,7 @@ func TestValidateServerEndpointsHealth(t *testing.T) {
 			"ShouldSetDefaults",
 			schema.ServerEndpointHealth{},
 			schema.ServerEndpointHealth{
-				Providers: []string{schema.ProviderNameStorage, schema.ProviderNameSession, schema.ProviderNameUser},
+				Providers: []string{schema.ProviderNameStorage, schema.ProviderNameCache, schema.ProviderNameUser},
 				Cache:     duration(time.Second * 10),
 			},
 			nil,
@@ -1163,7 +1230,7 @@ func TestValidateServerEndpointsHealth(t *testing.T) {
 			"ShouldRaiseErrorOnUnknownProvider",
 			schema.ServerEndpointHealth{Providers: []string{"nonexistent"}},
 			schema.ServerEndpointHealth{Providers: []string{"nonexistent"}, Cache: duration(time.Second * 10)},
-			[]string{"server: endpoints: health: option 'providers' must only include the values 'storage', 'session', 'user', 'notification', 'ntp', 'expressions', or 'webauthn-metadata' but it's configured as 'nonexistent'"},
+			[]string{"server: endpoints: health: option 'providers' must only include the values 'storage', 'cache', 'user', 'notification', 'ntp', 'expressions', 'duo', or 'webauthn-metadata' but it's configured as 'nonexistent'"},
 			nil,
 		},
 		{
@@ -1407,6 +1474,47 @@ func TestServerAuthzEndpointHeaders(t *testing.T) {
 			require.Len(t, validator.Errors(), len(tc.errs))
 
 			for i, expected := range tc.errs {
+				assert.EqualError(t, validator.Errors()[i], expected)
+			}
+		})
+	}
+}
+
+func TestValidateServerTrustedProxies(t *testing.T) {
+	testCases := []struct {
+		name     string
+		have     schema.ServerHeadersTrustedProxies
+		expected []string
+	}{
+		{"ShouldAllowDisabled", schema.ServerHeadersTrustedProxies{}, nil},
+		{"ShouldAllowEnabled", schema.ServerHeadersTrustedProxies{Enable: true}, nil},
+		{"ShouldAllowWalkWhenEnabled", schema.ServerHeadersTrustedProxies{Enable: true, WalkXForwardedFor: true}, nil},
+		{"ShouldAllowNetworksWhenEnabled", schema.ServerHeadersTrustedProxies{Enable: true, Networks: []*net.IPNet{{IP: net.IPv4(10, 0, 0, 0), Mask: net.CIDRMask(8, 32)}}}, nil},
+		{"ShouldAllowEmptyNetworksWhenDisabled", schema.ServerHeadersTrustedProxies{Networks: []*net.IPNet{}}, nil},
+		{
+			"ShouldErrorNetworksWhenDisabled",
+			schema.ServerHeadersTrustedProxies{Networks: []*net.IPNet{{IP: net.IPv4(10, 0, 0, 0), Mask: net.CIDRMask(8, 32)}}},
+			[]string{"server: headers: trusted_proxies: option 'networks' must not be configured unless option 'enable' is also enabled"},
+		},
+		{
+			"ShouldErrorWalkWhenDisabled",
+			schema.ServerHeadersTrustedProxies{WalkXForwardedFor: true},
+			[]string{"server: headers: trusted_proxies: option 'walk_x_forwarded_for' must not be enabled unless option 'enable' is also enabled"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			validator := schema.NewStructValidator()
+			config := &schema.Configuration{}
+
+			config.Server.Headers.TrustedProxies = tc.have
+
+			ValidateServer(config, validator)
+
+			require.Len(t, validator.Errors(), len(tc.expected))
+
+			for i, expected := range tc.expected {
 				assert.EqualError(t, validator.Errors()[i], expected)
 			}
 		})

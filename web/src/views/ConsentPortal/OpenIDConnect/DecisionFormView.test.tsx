@@ -112,15 +112,11 @@ const response = (overrides: Partial<any> = {}) => ({
     ...overrides,
 });
 
-const completionQuery = (decision: string) => {
-    const query = new URLSearchParams();
-
-    query.set("flow", "openid-connect");
-    query.set("subflow", "device_authorization");
-    query.set("decision", decision);
-
-    return query;
-};
+const completionQuery = (decision: string) => ({
+    decision,
+    flow: "openid-connect",
+    subflow: "device_authorization",
+});
 
 const renderView = (level: AuthenticationLevel = AuthenticationLevel.TwoFactor) =>
     render(<DecisionFormView state={{ authentication_level: level } as any} userInfo={userInfo} />);
@@ -194,7 +190,7 @@ it("navigates to the index route when unauthenticated", () => {
     expect(getConsentResponse).not.toHaveBeenCalled();
 });
 
-it("navigates to the index route when there is no flow id or user code", () => {
+it("navigates to the index route when there is no flow id", () => {
     mocks.flow.id = null;
 
     renderView();
@@ -203,12 +199,28 @@ it("navigates to the index route when there is no flow id or user code", () => {
     expect(getConsentResponse).not.toHaveBeenCalled();
 });
 
-it("requests the consent response with the flow id and user code", async () => {
+it("requests the consent response with the flow id", async () => {
+    await renderLoaded();
+
+    expect(getConsentResponse).toHaveBeenCalledWith("flow-1", null);
+});
+
+it("requests the consent response with the flow id and subflow during a device authorization", async () => {
+    mocks.flow.subflow = "device_authorization";
     mocks.userCode.current = "ABCD-1234";
 
     await renderLoaded();
 
-    expect(getConsentResponse).toHaveBeenCalledWith("flow-1", "ABCD-1234");
+    expect(getConsentResponse).toHaveBeenCalledWith("flow-1", "device_authorization");
+});
+
+it("navigates to the index route during a device authorization without a user code", () => {
+    mocks.flow.subflow = "device_authorization";
+
+    renderView();
+
+    expect(mocks.navigate).toHaveBeenCalledWith("/");
+    expect(getConsentResponse).not.toHaveBeenCalled();
 });
 
 it("navigates to the index route when the consent response fails", async () => {
@@ -309,7 +321,7 @@ it("accepts the consent request and redirects", async () => {
         fireEvent.click(screen.getByRole("button", { name: /Accept/ }));
     });
 
-    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", null, null);
+    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", null);
     expect(mocks.redirect).toHaveBeenCalledWith("https://app.example.com/callback");
 });
 
@@ -324,7 +336,7 @@ it("accepts the consent request with the selected claims", async () => {
         fireEvent.click(screen.getByRole("button", { name: /Accept/ }));
     });
 
-    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", ["name"], "flow-1", null, null);
+    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", ["name"], "flow-1", null);
 });
 
 it("accepts the consent request with pre-configuration when requested", async () => {
@@ -338,7 +350,7 @@ it("accepts the consent request with pre-configuration when requested", async ()
         fireEvent.click(screen.getByRole("button", { name: /Accept/ }));
     });
 
-    expect(postConsentResponseAccept).toHaveBeenCalledWith(true, "test-client", [], "flow-1", null, null);
+    expect(postConsentResponseAccept).toHaveBeenCalledWith(true, "test-client", [], "flow-1", null);
 });
 
 it("rejects the consent request and redirects", async () => {
@@ -348,7 +360,7 @@ it("rejects the consent request and redirects", async () => {
         fireEvent.click(screen.getByRole("button", { name: /Deny/ }));
     });
 
-    expect(postConsentResponseReject).toHaveBeenCalledWith("test-client", "flow-1", null, null);
+    expect(postConsentResponseReject).toHaveBeenCalledWith("test-client", "flow-1", null);
     expect(mocks.redirect).toHaveBeenCalledWith("https://app.example.com/denied");
 });
 
@@ -586,7 +598,7 @@ it("reauthenticates and then accepts when the password is submitted", async () =
         null,
         null,
     );
-    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", null, null);
+    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", null);
     expect(mocks.redirect).toHaveBeenCalledWith("https://app.example.com/callback");
 });
 
@@ -660,7 +672,7 @@ it("accepts on a second attempt after an incorrect password", async () => {
         fireEvent.click(screen.getByRole("button", { name: /Submit/ }));
     });
 
-    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", null, null);
+    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", null);
 });
 
 it("clears the failure once a new password is typed", async () => {
@@ -811,6 +823,7 @@ it("submits the user code and navigates to completion when accepting a device au
         fireEvent.click(screen.getByRole("button", { name: /Accept/ }));
     });
 
+    expect(postConsentResponseAccept).toHaveBeenCalledWith(false, "test-client", [], "flow-1", "device_authorization");
     expect(putDeviceCodeFlowUserCode).toHaveBeenCalledWith("flow-2", "ABCD-1234");
     expect(mocks.navigate).toHaveBeenCalledWith(
         "/consent/completion",
@@ -831,6 +844,7 @@ it("navigates to completion when denying a device authorization", async () => {
         fireEvent.click(screen.getByRole("button", { name: /Deny/ }));
     });
 
+    expect(postConsentResponseReject).toHaveBeenCalledWith("test-client", "flow-1", "device_authorization");
     expect(mocks.navigate).toHaveBeenCalledWith(
         "/consent/completion",
         false,
@@ -916,4 +930,38 @@ it("separates the account actions", async () => {
 
     expect(separator).toBeInTheDocument();
     expect(separator).toHaveAttribute("data-orientation", "vertical");
+});
+
+it("renders the client logo with src and alt when client_logo_uri is provided", async () => {
+    await renderLoaded(response({ client_logo_uri: "https://example.com/logo.png" }));
+
+    const logo = screen.getByRole("img", { name: "Test Client" });
+
+    expect(logo).toHaveAttribute("id", "openid-consent-client-logo");
+    expect(logo).toHaveAttribute("src", "https://example.com/logo.png");
+});
+
+it("does not render the client logo when client_logo_uri is omitted", async () => {
+    const { container } = await renderLoaded();
+
+    expect(container.querySelector("#openid-consent-client-logo")).toBeNull();
+});
+
+it("reports inline and does not reauthenticate when the password is longer than the maximum bytes", async () => {
+    await renderLoaded(response({ require_login: true }));
+
+    await acceptToReauthentication();
+
+    await act(async () => {
+        fireEvent.change(screen.getByLabelText("Password"), { target: { value: "é".repeat(129) } });
+    });
+
+    await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /Submit/ }));
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("The password must not be longer than {{max}} bytes");
+    expect(screen.getByLabelText("Password")).toHaveAttribute("aria-invalid", "true");
+    expect(postFirstFactorReauthenticate).not.toHaveBeenCalled();
+    expect(postConsentResponseAccept).not.toHaveBeenCalled();
 });

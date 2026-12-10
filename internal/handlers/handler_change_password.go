@@ -6,19 +6,37 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/authelia/authelia/v4/internal/authentication"
 	"github.com/authelia/authelia/v4/internal/middlewares"
+	"github.com/authelia/authelia/v4/internal/regulation"
 	"github.com/authelia/authelia/v4/internal/session"
 	"github.com/authelia/authelia/v4/internal/templates"
 )
 
-// ChangePasswordPOST handles the change password request.
-func ChangePasswordPOST(ctx *middlewares.AutheliaCtx) {
+// ChangePasswordPOST handles the change password request. The old password check is regulated and every
+// unsuccessful request is delayed using the provided delayer.
+func ChangePasswordPOST(delayer middlewares.Delayer) middlewares.RequestHandler {
+	return func(ctx *middlewares.AutheliaCtx) {
+		var successful bool
+
+		requestTime := time.Now()
+
+		if delayer != nil {
+			defer delayer.Delay(ctx, requestTime, &successful)
+		}
+
+		handleChangePasswordPOST(ctx, &successful)
+	}
+}
+
+func handleChangePasswordPOST(ctx *middlewares.AutheliaCtx, successful *bool) {
 	var (
 		userSession session.UserSession
-		provider    *session.Session
+		provider    session.Strategy
 		err         error
 	)
 	if provider, err = ctx.GetSessionProvider(); err != nil {
@@ -30,7 +48,9 @@ func ChangePasswordPOST(ctx *middlewares.AutheliaCtx) {
 		return
 	}
 
-	if userSession, err = provider.GetSession(ctx.RequestCtx); err != nil {
+	var current *session.UserSession
+
+	if current, err = provider.Get(ctx); err != nil {
 		ctx.GetLogger().WithError(err).
 			Error("Unable to change password for user: error occurred retrieving session for user")
 		ctx.SetJSONError(messageUnableToChangePassword)
@@ -39,7 +59,22 @@ func ChangePasswordPOST(ctx *middlewares.AutheliaCtx) {
 		return
 	}
 
+	if err = ctx.RegenerateSession(); err != nil {
+		ctx.GetLogger().WithError(err).
+			Error("Unable to change password for user: failed to regenerate session")
+		ctx.SetJSONError(messageUnableToChangePassword)
+		ctx.SetStatusCode(http.StatusInternalServerError)
+
+		return
+	}
+
+	userSession = *current
+
 	username := userSession.Username
+
+	if userSession.IsPasswordChangeRequired() {
+		username = *userSession.PasswordChangeRequiredUsername
+	}
 
 	var requestBody changePasswordRequestBody
 
@@ -53,7 +88,11 @@ func ChangePasswordPOST(ctx *middlewares.AutheliaCtx) {
 		return
 	}
 
-	if err = ctx.Providers.PasswordPolicy.Check(requestBody.NewPassword); err != nil {
+	if err = validatePasswordLength(requestBody.NewPassword); err == nil {
+		err = ctx.Providers.PasswordPolicy.Check(requestBody.NewPassword)
+	}
+
+	if err != nil {
 		ctx.GetLogger().WithError(err).
 			WithFields(map[string]any{"username": username}).
 			Debug("Unable to change password for user as their new password was weak or empty")
@@ -63,49 +102,27 @@ func ChangePasswordPOST(ctx *middlewares.AutheliaCtx) {
 		return
 	}
 
-	if err = ctx.Providers.UserProvider.ChangePassword(username, requestBody.OldPassword, requestBody.NewPassword); err != nil {
-		switch {
-		case errors.Is(err, authentication.ErrIncorrectPassword):
-			ctx.GetLogger().WithError(err).
-				WithFields(map[string]any{"username": username}).
-				Debug("Unable to change password for user as their old password was incorrect")
-			ctx.SetJSONError(messageIncorrectPassword)
-			ctx.SetStatusCode(http.StatusUnauthorized)
-		case errors.Is(err, authentication.ErrPasswordWeak):
-			ctx.GetLogger().WithError(err).
-				WithFields(map[string]any{"username": username}).
-				Debug("Unable to change password for user as their new password was weak or empty")
-			ctx.SetJSONError(messagePasswordWeak)
-			ctx.SetStatusCode(http.StatusBadRequest)
-		case errors.Is(err, authentication.ErrAuthenticationFailed):
-			ctx.GetLogger().WithError(err).
-				WithFields(map[string]any{"username": username}).
-				Error("Unable to change password for user as authentication failed for the user")
-			ctx.SetJSONError(messageOperationFailed)
-			ctx.SetStatusCode(http.StatusUnauthorized)
-		default:
-			ctx.GetLogger().WithError(err).
-				WithFields(map[string]any{"username": username}).
-				Error("Unable to change password for user for an unknown reason")
-			ctx.SetJSONError(messageOperationFailed)
-			ctx.SetStatusCode(http.StatusInternalServerError)
-		}
-
+	if !handleChangePasswordAttempt(ctx, username, requestBody) {
 		return
 	}
+
+	*successful = true
 
 	ctx.GetLogger().
 		WithFields(map[string]any{"username": username}).
 		Debug("User has changed their password")
 
-	if err = provider.SaveSession(ctx.RequestCtx, userSession); err != nil {
-		ctx.GetLogger().WithError(err).
-			WithFields(map[string]any{"username": username}).
-			Error("Unable to update password change state")
-		ctx.SetJSONError(messageOperationFailed)
+	recordUserPasswordChanged(ctx, username)
 
+	if err = middlewares.RevokeAdminElevation(ctx, &userSession); err != nil {
+		ctx.GetLogger().WithError(err).WithFields(map[string]any{"username": username}).Error("Error occurred revoking the administrator session elevation after the password change")
+	}
+
+	if !handleChangePasswordSession(ctx, provider, &userSession, username) {
 		return
 	}
+
+	destroyOtherSessions(ctx, username, userSession.PublicID)
 
 	userInfo, err := ctx.Providers.UserProvider.GetDetails(username)
 	if err != nil {
@@ -153,5 +170,117 @@ func ChangePasswordPOST(ctx *middlewares.AutheliaCtx) {
 		ctx.ReplyOK()
 
 		return
+	}
+}
+
+func destroyOtherSessions(ctx *middlewares.AutheliaCtx, username, pid string) {
+	if err := ctx.Providers.Session.DestroyByUsername(ctx, username, pid); err != nil {
+		ctx.GetLogger().WithError(err).
+			WithFields(map[string]any{"username": username}).
+			Error("User has changed their password but some of their other sessions could not be destroyed")
+	}
+}
+
+func handleChangePasswordSession(ctx *middlewares.AutheliaCtx, provider session.Strategy, userSession *session.UserSession, username string) (ok bool) {
+	var err error
+
+	if userSession.IsPasswordChangeRequired() {
+		if err = completePasswordChangeRequired(ctx, provider, username); err != nil {
+			ctx.GetLogger().WithError(err).
+				WithFields(map[string]any{"username": username}).
+				Error("Unable to complete the required password change for user")
+			ctx.SetJSONError(messageOperationFailed)
+
+			return false
+		}
+
+		return true
+	}
+
+	handleClearPasswordChangeRequired(ctx, username)
+
+	if err = provider.Save(ctx, userSession); err != nil {
+		ctx.GetLogger().WithError(err).
+			WithFields(map[string]any{"username": username}).
+			Error("Unable to update password change state")
+		ctx.SetJSONError(messageOperationFailed)
+
+		return false
+	}
+
+	return true
+}
+
+func handleChangePasswordAttempt(ctx *middlewares.AutheliaCtx, username string, requestBody changePasswordRequestBody) (ok bool) {
+	var (
+		ban     regulation.BanType
+		expires *time.Time
+		err     error
+	)
+
+	if ban, _, expires, err = ctx.Providers.Regulator.BanCheck(ctx, username); err != nil {
+		if errors.Is(err, regulation.ErrUserIsBanned) {
+			doMarkAuthenticationAttempt(ctx, false, regulation.NewBan(ban, username, expires), regulation.AuthType1FA, nil)
+
+			ctx.SetJSONError(messageIncorrectPassword)
+			ctx.SetStatusCode(http.StatusUnauthorized)
+
+			return false
+		}
+
+		ctx.GetLogger().WithError(err).Errorf(logFmtErrRegulationFail, regulation.AuthType1FA, username)
+		ctx.SetJSONError(messageIncorrectPassword)
+		ctx.SetStatusCode(http.StatusUnauthorized)
+
+		return false
+	}
+
+	if err = validatePasswordLength(requestBody.OldPassword); err != nil {
+		err = fmt.Errorf("%w: %w", authentication.ErrIncorrectPassword, err)
+	} else {
+		err = ctx.Providers.UserProvider.ChangePassword(username, requestBody.OldPassword, requestBody.NewPassword)
+	}
+
+	if err != nil {
+		if errors.Is(err, authentication.ErrIncorrectPassword) || errors.Is(err, authentication.ErrAuthenticationFailed) {
+			doMarkAuthenticationAttempt(ctx, false, regulation.NewBan(regulation.BanTypeNone, username, nil), regulation.AuthType1FA, err)
+		}
+
+		handleChangePasswordError(ctx, username, err)
+
+		return false
+	}
+
+	doMarkAuthenticationAttempt(ctx, true, regulation.NewBan(regulation.BanTypeNone, username, nil), regulation.AuthType1FA, nil)
+
+	return true
+}
+
+func handleChangePasswordError(ctx *middlewares.AutheliaCtx, username string, err error) {
+	switch {
+	case errors.Is(err, authentication.ErrIncorrectPassword):
+		ctx.GetLogger().WithError(err).
+			WithFields(map[string]any{"username": username}).
+			Debug("Unable to change password for user as their old password was incorrect")
+		ctx.SetJSONError(messageIncorrectPassword)
+		ctx.SetStatusCode(http.StatusUnauthorized)
+	case errors.Is(err, authentication.ErrPasswordWeak):
+		ctx.GetLogger().WithError(err).
+			WithFields(map[string]any{"username": username}).
+			Debug("Unable to change password for user as their new password was weak or empty")
+		ctx.SetJSONError(messagePasswordWeak)
+		ctx.SetStatusCode(http.StatusBadRequest)
+	case errors.Is(err, authentication.ErrAuthenticationFailed):
+		ctx.GetLogger().WithError(err).
+			WithFields(map[string]any{"username": username}).
+			Error("Unable to change password for user as authentication failed for the user")
+		ctx.SetJSONError(messageOperationFailed)
+		ctx.SetStatusCode(http.StatusUnauthorized)
+	default:
+		ctx.GetLogger().WithError(err).
+			WithFields(map[string]any{"username": username}).
+			Error("Unable to change password for user for an unknown reason")
+		ctx.SetJSONError(messageOperationFailed)
+		ctx.SetStatusCode(http.StatusInternalServerError)
 	}
 }

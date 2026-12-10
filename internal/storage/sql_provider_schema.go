@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
+	"slices"
 	"strconv"
 	"time"
 
@@ -43,10 +45,6 @@ func (p *SQLProvider) truncateSQLite3(ctx context.Context, conn SQLXConnection, 
 
 	if _, err = conn.ExecContext(ctx, "DELETE FROM sqlite_sequence WHERE name = ?;", table); err != nil {
 		return fmt.Errorf("error occurred deleting the start sequence: %w", err)
-	}
-
-	if _, err = conn.ExecContext(ctx, "VACUUM;"); err != nil {
-		return fmt.Errorf("error occurred vacuuming the database: %w", err)
 	}
 
 	return nil
@@ -285,6 +283,12 @@ func (p *SQLProvider) schemaMigrateLock(ctx context.Context, conn SQLXConnection
 }
 
 func (p *SQLProvider) schemaMigrateApply(ctx context.Context, conn SQLXConnection, migration model.SchemaMigration, prior, target int) (err error) {
+	if migration.Up && migration.Version == 38 && prior >= 31 {
+		if err = p.ensureSessionTableForWeChatUpgrade(ctx, conn); err != nil {
+			return fmt.Errorf(errFmtFailedMigration, migration.Version, migration.Name, err)
+		}
+	}
+
 	if migration.NotEmpty() {
 		if _, err = conn.ExecContext(ctx, migration.Query); err != nil {
 			return fmt.Errorf(errFmtFailedMigration, migration.Version, migration.Name, err)
@@ -332,6 +336,29 @@ func (p *SQLProvider) schemaMigrateApply(ctx context.Context, conn SQLXConnectio
 	}
 
 	return nil
+}
+
+// Older WeChat deployments used version 31 for their own tables and skipped upstream's session table.
+func (p *SQLProvider) ensureSessionTableForWeChatUpgrade(ctx context.Context, conn SQLXConnection) error {
+	var (
+		tables []string
+		args   []any
+	)
+	if p.schema != "" {
+		args = append(args, p.schema)
+	}
+	if err := conn.SelectContext(ctx, &tables, p.sqlSelectExistingTables, args...); err != nil {
+		return err
+	}
+	if slices.Contains(tables, tableSession) {
+		return nil
+	}
+	query, err := migrationsFS.ReadFile(path.Join(pathMigrations, p.name, "V0031.Sessions.up.sql"))
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, string(query))
+	return err
 }
 
 func (p *SQLProvider) schemaMigrateApplySpecial(ctx context.Context, conn SQLXConnection, migration model.SchemaMigration, prior, target int) (err error) {

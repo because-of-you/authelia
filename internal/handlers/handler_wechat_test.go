@@ -16,6 +16,7 @@ import (
 
 	"github.com/authelia/authelia/v4/internal/authentication"
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
+	"github.com/authelia/authelia/v4/internal/middlewares"
 	"github.com/authelia/authelia/v4/internal/mocks"
 	"github.com/authelia/authelia/v4/internal/model"
 	"github.com/authelia/authelia/v4/internal/session"
@@ -141,19 +142,20 @@ func TestWeChatBrowserSessionRevalidatesBindingEveryTime(t *testing.T) {
 			p := &wechatRefreshProvider{UserProvider: mock.UserProviderMock, details: tc.details, err: tc.err}
 			mock.Ctx.Providers.UserProvider = p
 			mock.Ctx.Configuration.WeChat = &schema.WeChat{AppID: "wx0123456789abcdef"}
-			s := session.NewDefaultUserSession()
-			s.SetOneFactorWeChat(time.Now(), &authentication.UserDetails{Username: "Alice", Groups: []string{"old"}})
+			s := session.NewUserSession("Alice")
+			s.SetOneFactorWeChat(time.Now())
 			s.WeChatAppID, s.WeChatOpenID = "wx0123456789abcdef", "open-id"
 			s.RefreshTTL = time.Now().Add(time.Hour)
-			_, invalid := handleSessionValidateRefresh(mock.Ctx, &s, schema.NewRefreshIntervalDurationNever())
+			details, err := middlewares.ResolveWeChatSession(p, mock.Ctx.Configuration.WeChat, s)
+			invalid := err != nil
 			if invalid != tc.wantInvalid {
 				t.Fatalf("invalid=%v, want %v", invalid, tc.wantInvalid)
 			}
 			if p.calls != 1 {
 				t.Fatalf("expected a fresh identity lookup, got %d", p.calls)
 			}
-			if tc.wantGroup != "" && (len(s.Groups) != 1 || s.Groups[0] != tc.wantGroup) {
-				t.Fatalf("groups not refreshed: %v", s.Groups)
+			if tc.wantGroup != "" && (details == nil || len(details.Groups) != 1 || details.Groups[0] != tc.wantGroup) {
+				t.Fatalf("groups not refreshed: %+v", details)
 			}
 		})
 	}
@@ -165,10 +167,11 @@ func TestWeChatBrowserSessionRejectsChangedAppID(t *testing.T) {
 	p := &wechatRefreshProvider{UserProvider: mock.UserProviderMock, details: &authentication.UserDetails{Username: "Alice"}}
 	mock.Ctx.Providers.UserProvider = p
 	mock.Ctx.Configuration.WeChat = &schema.WeChat{AppID: "wxproductionappid"}
-	s := session.NewDefaultUserSession()
-	s.SetOneFactorWeChat(time.Now(), &authentication.UserDetails{Username: "Alice"})
+	s := session.NewUserSession("Alice")
+	s.SetOneFactorWeChat(time.Now())
 	s.WeChatAppID, s.WeChatOpenID = "wx0123456789abcdef", "open-id"
-	_, invalid := handleSessionValidateRefresh(mock.Ctx, &s, schema.NewRefreshIntervalDurationNever())
+	_, err := middlewares.ResolveWeChatSession(p, mock.Ctx.Configuration.WeChat, s)
+	invalid := err != nil
 	if !invalid || p.calls != 0 {
 		t.Fatalf("changed AppID was accepted: invalid=%v, lookups=%d", invalid, p.calls)
 	}

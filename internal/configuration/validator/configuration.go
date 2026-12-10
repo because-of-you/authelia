@@ -39,6 +39,8 @@ func ValidateConfiguration(config *schema.Configuration, validator *schema.Struc
 
 	validateDefault2FAMethod(config, validator)
 
+	ValidateAdministration(config, validator)
+
 	ValidateTheme(config, validator)
 
 	ValidateLog(config, validator)
@@ -49,17 +51,23 @@ func ValidateConfiguration(config *schema.Configuration, validator *schema.Struc
 
 	ValidateWebAuthn(config, validator)
 
+	validateAdministrationElevatedSessionSecondFactor(config, validator)
+
 	ValidateIdentityValidation(config, validator)
 
-	ValidateAuthenticationBackend(&config.AuthenticationBackend, validator)
+	ValidateAuthenticationBackend(config, validator)
 
 	ValidateDefinitions(config, validator)
+
+	validateAuthenticationBackendPasswordChange(config, validator)
 
 	ValidateAccessControl(config, validator)
 
 	ValidateRules(config, validator)
 
 	ValidateSession(config, validator)
+
+	ValidateCache(config, validator)
 
 	ValidateRegulation(config, validator)
 
@@ -124,6 +132,7 @@ type ValidateCtx struct {
 	tlsconfig *tls.Config
 
 	cacheSectorIdentifierURIs map[string][]string
+	cacheLogoURIProbes        map[string]error
 
 	context.Context
 }

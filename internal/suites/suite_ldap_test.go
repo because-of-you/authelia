@@ -41,7 +41,19 @@ func (s *LDAPSuite) TestSigninEmailScenario() {
 }
 
 func (s *LDAPSuite) TestChangePasswordScenario() {
-	suite.Run(s.T(), NewChangePasswordScenario())
+	suite.Run(s.T(), NewChangePasswordScenario(NewPasswordChangeRequiredLDAPBackend()))
+}
+
+func (s *LDAPSuite) TestUserManagementOpenLDAPScenario() {
+	suite.Run(s.T(), NewUserManagementAPIScenario())
+}
+
+func (s *LDAPSuite) TestGroupManagementScenario() {
+	suite.Run(s.T(), NewGroupManagementAPIScenario())
+}
+
+func (s *LDAPSuite) TestUserManagementUIScenario() {
+	suite.Run(s.T(), NewUserManagementUIScenario())
 }
 
 func TestLDAPSuite(t *testing.T) {

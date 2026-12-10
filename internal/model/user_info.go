@@ -5,11 +5,16 @@
 package model
 
 import (
+	"time"
+
 	"github.com/authelia/authelia/v4/internal/utils"
 )
 
 // UserInfo represents the user information required by the web UI.
 type UserInfo struct {
+	// The user's username.
+	Username string `db:"-" json:"username"`
+
 	// The users display name.
 	DisplayName string `db:"-" json:"display_name"`
 
@@ -18,6 +23,17 @@ type UserInfo struct {
 
 	// The users email address.
 	Emails []string `db:"-" json:"emails"`
+
+	Groups []string `db:"-" json:"groups"`
+
+	// The last time the user logged in successfully.
+	LastLoggedIn *time.Time `db:"last_logged_in" json:"last_logged_in"`
+
+	// The last time the user changed their password.
+	LastPasswordChange *time.Time `db:"last_password_change" json:"last_password_change"`
+
+	// The time when the user was created.
+	UserCreatedAt *time.Time `db:"user_created_at" json:"user_created_at"`
 
 	// The preferred 2FA method.
 	Method string `db:"second_factor_method" json:"method" valid:"required"`
@@ -30,6 +46,12 @@ type UserInfo struct {
 
 	// True if a duo device has been configured as the preferred.
 	HasDuo bool `db:"has_duo" json:"has_duo" valid:"required"`
+
+	// True if the user has at least one unused recovery code.
+	HasRecoveryCodes bool `db:"-" json:"has_recovery_codes"`
+
+	// True if the user has 2 or fewer unused recovery codes (used by the frontend to show a low-codes nudge).
+	LowRecoveryCodes bool `db:"-" json:"low_recovery_codes"`
 }
 
 // SetDefaultPreferred2FAMethod configures the default method based on what is configured as available and the users available methods.

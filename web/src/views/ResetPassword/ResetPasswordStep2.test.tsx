@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
 
 import { PasswordPolicyMode } from "@models/PasswordPolicy";
+import { ErrorCode } from "@services/ErrorCode";
 import { getPasswordPolicyConfiguration } from "@services/PasswordPolicyConfiguration";
 import { RateLimitedError } from "@services/RateLimit";
 import { completeResetPasswordProcess, resetPassword } from "@services/ResetPassword";
+import { ServiceError } from "@services/ServiceError";
 import ResetPasswordStep2 from "@views/ResetPassword/ResetPasswordStep2";
 
 const mocks = vi.hoisted(() => ({
@@ -36,8 +37,8 @@ vi.mock("@hooks/QueryParam", () => ({
     useQueryParam: () => queryParam.token,
 }));
 
-vi.mock("react-router", async () => {
-    const actual = await vi.importActual("react-router");
+vi.mock("@tanstack/react-router", async () => {
+    const actual = await vi.importActual("@tanstack/react-router");
     return { ...actual, useNavigate: () => mocks.navigate };
 });
 
@@ -74,11 +75,7 @@ const standardPolicy = {
 };
 
 function renderStep() {
-    return render(
-        <MemoryRouter>
-            <ResetPasswordStep2 />
-        </MemoryRouter>,
-    );
+    return render(<ResetPasswordStep2 />);
 }
 
 function getPassword1() {
@@ -156,6 +153,22 @@ describe("rendering", () => {
     });
 });
 
+describe("self-service reset disabled", () => {
+    afterEach(() => {
+        document.body.dataset.resetpassword = "true";
+    });
+
+    it("completes the reset when self-service reset is disabled", async () => {
+        document.body.dataset.resetpassword = "false";
+
+        await renderReady();
+
+        expect(completeProcessMock).toHaveBeenCalledWith("test-token");
+        expect(getPassword1()).not.toBeDisabled();
+        expect(getPassword2()).not.toBeDisabled();
+    });
+});
+
 describe("process initiation", () => {
     it("starts the process once a token becomes available", async () => {
         queryParam.token = undefined;
@@ -169,11 +182,7 @@ describe("process initiation", () => {
 
         queryParam.token = "test-token";
 
-        rerender(
-            <MemoryRouter>
-                <ResetPasswordStep2 />
-            </MemoryRouter>,
-        );
+        rerender(<ResetPasswordStep2 />);
 
         await waitFor(() => expect(completeProcessMock).toHaveBeenCalledWith("test-token"));
     });
@@ -183,11 +192,7 @@ describe("process initiation", () => {
 
         await waitFor(() => expect(completeProcessMock).toHaveBeenCalledTimes(1));
 
-        rerender(
-            <MemoryRouter>
-                <ResetPasswordStep2 />
-            </MemoryRouter>,
-        );
+        rerender(<ResetPasswordStep2 />);
 
         await waitFor(() => expect(completeProcessMock).toHaveBeenCalledTimes(1));
     });
@@ -322,7 +327,7 @@ describe("resetting", () => {
             await vi.advanceTimersByTimeAsync(1500);
         });
 
-        expect(mocks.navigate).toHaveBeenCalledWith("/");
+        expect(mocks.navigate).toHaveBeenCalledWith({ to: "/" });
     });
 
     it("resets when Enter is pressed on the repeat field", async () => {
@@ -362,8 +367,27 @@ describe("resetting", () => {
         expect(mocks.createErrorNotification).toHaveBeenCalledWith("There was an issue resetting the password");
     });
 
-    it("reports a policy violation reported as 0000052D.", async () => {
-        resetPasswordMock.mockRejectedValue(new Error("LDAP error 0000052D. rejected"));
+    it.each<ErrorCode>(["password_policy", "password_backend_complexity"])(
+        "reports a policy violation for the %s code",
+        async (code) => {
+            resetPasswordMock.mockRejectedValue(new ServiceError("Failed POST", 200, code));
+
+            await renderReady();
+
+            fireEvent.change(getPassword1(), { target: { value: "password123" } });
+            fireEvent.change(getPassword2(), { target: { value: "password123" } });
+            fireEvent.click(getReset());
+
+            await waitFor(() =>
+                expect(mocks.createErrorNotification).toHaveBeenCalledWith(
+                    "Your supplied password does not meet the password policy requirements",
+                ),
+            );
+        },
+    );
+
+    it("does not infer a policy violation from the error message", async () => {
+        resetPasswordMock.mockRejectedValue(new Error("password does not meet policy 0000052D."));
 
         await renderReady();
 
@@ -372,25 +396,7 @@ describe("resetting", () => {
         fireEvent.click(getReset());
 
         await waitFor(() =>
-            expect(mocks.createErrorNotification).toHaveBeenCalledWith(
-                "Your supplied password does not meet the password policy requirements",
-            ),
-        );
-    });
-
-    it("reports a policy violation reported as policy", async () => {
-        resetPasswordMock.mockRejectedValue(new Error("password does not meet policy"));
-
-        await renderReady();
-
-        fireEvent.change(getPassword1(), { target: { value: "password123" } });
-        fireEvent.change(getPassword2(), { target: { value: "password123" } });
-        fireEvent.click(getReset());
-
-        await waitFor(() =>
-            expect(mocks.createErrorNotification).toHaveBeenCalledWith(
-                "Your supplied password does not meet the password policy requirements",
-            ),
+            expect(mocks.createErrorNotification).toHaveBeenCalledWith("There was an issue resetting the password"),
         );
     });
 
@@ -412,7 +418,7 @@ describe("cancelling", () => {
 
         fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-        expect(mocks.navigate).toHaveBeenCalledWith("/");
+        expect(mocks.navigate).toHaveBeenCalledWith({ to: "/" });
     });
 });
 
@@ -431,5 +437,24 @@ describe("password visibility toggle", () => {
         await waitFor(() => expect(getPassword1()).toHaveAttribute("type", "password"));
         expect(getPassword2()).toHaveAttribute("type", "password");
         expect(toggle).toHaveAttribute("aria-pressed", "false");
+    });
+});
+
+describe("password length", () => {
+    it("rejects a new password longer than the maximum bytes", async () => {
+        await renderReady();
+
+        const value = "é".repeat(129);
+
+        fireEvent.change(getPassword1(), { target: { value } });
+        fireEvent.change(getPassword2(), { target: { value } });
+        fireEvent.click(getReset());
+
+        await waitFor(() =>
+            expect(mocks.createErrorNotification).toHaveBeenCalledWith(
+                "The password must not be longer than {{max}} bytes",
+            ),
+        );
+        expect(resetPasswordMock).not.toHaveBeenCalled();
     });
 });

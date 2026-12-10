@@ -14,6 +14,14 @@ import {
     validateStatusOneTimeCode,
 } from "@services/Api";
 import { PostWithOptionalResponse } from "@services/Client";
+import { ServiceError } from "@services/ServiceError";
+
+export type ReauthenticationMethod = "password" | "second_factor";
+
+export interface ReauthenticationRequirement {
+    require_reauthentication: boolean;
+    reauthentication_methods: ReauthenticationMethod[];
+}
 
 export interface UserSessionElevation {
     require_second_factor: boolean;
@@ -35,8 +43,12 @@ export async function getUserSessionElevation() {
     });
 
     if (res.status !== 200 || hasServiceError(res).errored) {
-        throw new Error(
-            `Failed POST to ${UserSessionElevationPath}. Code: ${res.status}. Message: ${hasServiceError(res).message}`,
+        const { code, message } = hasServiceError(res);
+
+        throw new ServiceError(
+            `Failed POST to ${UserSessionElevationPath}. Code: ${res.status}. Message: ${message}`,
+            res.status,
+            code,
         );
     }
 

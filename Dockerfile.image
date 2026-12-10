@@ -5,10 +5,12 @@
 # The frontend output is architecture independent, so build it on the runner.
 FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS frontend
 WORKDIR /src/web
-RUN npm install --global pnpm@12.16.1
+RUN npm install --global pnpm@12.28.0
 COPY web/ ./
+# This optional OpenBSD binary is absent from the registry manifest and unused in Linux builds.
 RUN --mount=type=cache,id=authelia-pnpm-store,target=/pnpm/store \
-    pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm/store && \
+    pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm/store \
+        --config.minimum-release-age-exclude=lefthook-openbsd-x64@2.3.2 && \
     pnpm build
 
 # Build on the target platform because SQLite requires CGO.

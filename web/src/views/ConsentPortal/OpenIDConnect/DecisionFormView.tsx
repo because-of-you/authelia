@@ -31,6 +31,7 @@ import { useRedirector } from "@hooks/Redirector";
 import { useRouterNavigate } from "@hooks/RouterNavigate";
 import LoginLayout from "@layouts/LoginLayout";
 import { UserInfo } from "@models/UserInfo";
+import { PortalSearch } from "@root/router/Search";
 import {
     ConsentGetResponseBody,
     getConsentResponse,
@@ -40,6 +41,7 @@ import {
 } from "@services/ConsentOpenIDConnect";
 import { postFirstFactorReauthenticate } from "@services/Password";
 import { AutheliaState, AuthenticationLevel } from "@services/State";
+import { PasswordMaxLength, isPasswordTooLong } from "@utils/PasswordLength";
 import DecisionFormPreConfiguration from "@views/ConsentPortal/OpenIDConnect/DecisionFormPreConfiguration";
 import DecisionFormReauthentication, {
     Props as ReauthenticationProps,
@@ -89,8 +91,8 @@ function DecisionFormView({ state, userInfo }: Props) {
     useEffect(() => {
         if (state.authentication_level === AuthenticationLevel.Unauthenticated) {
             navigate(IndexRoute);
-        } else if (flowID || userCode) {
-            getConsentResponse(flowID, userCode)
+        } else if (flowID && (subflow !== SubFlowNameDeviceAuthorization || userCode)) {
+            getConsentResponse(flowID, subflow)
                 .then((r) => {
                     setResponse(r);
                     setClaims(r.claims || []);
@@ -101,7 +103,7 @@ function DecisionFormView({ state, userInfo }: Props) {
         } else {
             navigate(IndexRoute);
         }
-    }, [flowID, navigate, state.authentication_level, userCode]);
+    }, [flowID, navigate, state.authentication_level, subflow, userCode]);
 
     useEffect(() => {
         if (error) {
@@ -126,19 +128,19 @@ function DecisionFormView({ state, userInfo }: Props) {
 
     const navigateCompletion = useCallback(
         (decision: string) => {
-            const query = new URLSearchParams();
+            const query: PortalSearch = {};
 
             if (flow) {
-                query.set(Flow, flow);
+                query[Flow] = flow;
             }
 
             if (subflow) {
-                query.set(SubFlow, subflow);
+                query[SubFlow] = subflow;
             }
 
-            query.set(Decision, decision);
+            query[Decision] = decision;
 
-            navigate(ConsentRoute + ConsentCompletionSubRoute, false, false, false, query);
+            navigate(`${ConsentRoute}${ConsentCompletionSubRoute}`, false, false, false, query);
         },
         [flow, navigate, subflow],
     );
@@ -150,14 +152,7 @@ function DecisionFormView({ state, userInfo }: Props) {
             return;
         }
 
-        const res = await postConsentResponseAccept(
-            preConfigure,
-            response.client_id,
-            claims,
-            flowID,
-            subflow,
-            userCode,
-        );
+        const res = await postConsentResponseAccept(preConfigure, response.client_id, claims, flowID, subflow);
 
         if (subflow === SubFlowNameDeviceAuthorization) {
             if (res.flow_id && userCode) {
@@ -215,6 +210,20 @@ function DecisionFormView({ state, userInfo }: Props) {
             return;
         }
 
+        if (isPasswordTooLong(password)) {
+            setErrorPassword(true);
+            setFailure(
+                translate("The password must not be longer than {{max}} bytes", {
+                    max: PasswordMaxLength,
+                    ns: "portal",
+                }),
+            );
+
+            focusPassword();
+
+            return;
+        }
+
         const fail = (message: string) => {
             setFailure(message);
             setPassword("");
@@ -232,7 +241,11 @@ function DecisionFormView({ state, userInfo }: Props) {
             return;
         }
 
-        const r = await getConsentResponse(flowID, userCode);
+        if (!flowID) {
+            return;
+        }
+
+        const r = await getConsentResponse(flowID, subflow);
 
         setResponse(r);
 
@@ -259,7 +272,7 @@ function DecisionFormView({ state, userInfo }: Props) {
             return;
         }
 
-        const res = await postConsentResponseReject(response.client_id, flowID, subflow, userCode);
+        const res = await postConsentResponseReject(response.client_id, flowID, subflow);
 
         if (subflow === SubFlowNameDeviceAuthorization) {
             navigateCompletion(DecisionRejected);
@@ -268,7 +281,7 @@ function DecisionFormView({ state, userInfo }: Props) {
         } else {
             createErrorNotification(translate("Failed to redirect you", { ns: "portal" }));
         }
-    }, [createErrorNotification, flowID, navigateCompletion, redirect, subflow, translate, userCode]);
+    }, [createErrorNotification, flowID, navigateCompletion, redirect, subflow, translate]);
 
     const handlePasswordChange = useCallback((value: string) => {
         setErrorPassword(false);

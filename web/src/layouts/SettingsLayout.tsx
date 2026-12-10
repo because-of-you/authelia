@@ -5,7 +5,7 @@
 import { ReactNode, SyntheticEvent, useCallback, useEffect, useState } from "react";
 
 import { cn } from "cn";
-import { LayoutDashboard, Menu, Shield, ShieldCheck, X } from "lucide-react";
+import { LayoutDashboard, Link2, Menu, Shield, ShieldCheck, Users, UsersRound, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@components/UI/Button";
@@ -15,10 +15,17 @@ import { EncodedName } from "@constants/constants";
 import {
     IndexRoute,
     SecuritySubRoute,
+    SettingsExternalIdentitySubRoute,
+    SettingsGroupManagementSubRoute,
     SettingsRoute,
     SettingsTwoFactorAuthenticationSubRoute,
+    SettingsUserManagementSubRoute,
 } from "@constants/Routes";
-import { useRouterNavigate } from "@hooks/RouterNavigate";
+import AdminElevationContextProvider from "@contexts/AdminElevationContext";
+import { RouterPath, useRouterNavigate } from "@hooks/RouterNavigate";
+import { useUserInfoGET } from "@hooks/UserInfo";
+import { Administration } from "@models/UserInfo";
+import { getExternalIdentityLogin } from "@utils/Configuration";
 
 export interface Props {
     children?: ReactNode;
@@ -31,11 +38,28 @@ const SettingsLayout = function (props: Props) {
     const { t: translate } = useTranslation("settings");
     const [drawerOpen, setDrawerOpen] = useState(false);
 
+    const { data: userInfo, error: fetchUserInfoError } = useUserInfoGET();
+
     useEffect(() => {
         document.title = translate("Settings - {{authelia}}", { authelia: atob(String.fromCodePoint(...EncodedName)) });
     }, [translate]);
 
     const drawerWidth = props.drawerWidth ?? defaultDrawerWidth;
+
+    const isItemVisible = useCallback(
+        (item: NavItem) => {
+            if (item.keyname === "external-identity" && !getExternalIdentityLogin()) return false;
+
+            if (!item.requireAdministration) return true;
+
+            if (fetchUserInfoError || !userInfo) {
+                return false;
+            }
+
+            return userInfo.administration?.[item.requireAdministration] === true;
+        },
+        [userInfo, fetchUserInfoError],
+    );
 
     const handleToggleDrawer = (event: SyntheticEvent) => {
         if (
@@ -72,7 +96,7 @@ const SettingsLayout = function (props: Props) {
                         <SheetTitle className="my-4 text-lg font-medium">{translate("Settings")}</SheetTitle>
                         <Separator />
                         <ul className="list-none p-0">
-                            {navItems.map((item) => (
+                            {navItems.filter(isItemVisible).map((item) => (
                                 <DrawerNavItem
                                     key={item.keyname}
                                     keyname={item.keyname}
@@ -86,7 +110,9 @@ const SettingsLayout = function (props: Props) {
                     </div>
                 </SheetContent>
             </Sheet>
-            <main className="grow p-0 pt-14 sm:p-6 sm:pt-20">{props.children}</main>
+            <main className="min-w-0 grow p-0 pt-14 sm:p-6 sm:pt-20">
+                <AdminElevationContextProvider>{props.children}</AdminElevationContextProvider>
+            </main>
         </div>
     );
 };
@@ -94,8 +120,9 @@ const SettingsLayout = function (props: Props) {
 interface NavItem {
     keyname: string;
     text: string;
-    pathname: string;
+    pathname: RouterPath;
     icon?: ReactNode;
+    requireAdministration?: keyof Administration;
 }
 
 const navItems: NavItem[] = [
@@ -116,6 +143,26 @@ const navItems: NavItem[] = [
         keyname: "twofactor",
         pathname: `${SettingsRoute}${SettingsTwoFactorAuthenticationSubRoute}`,
         text: "Two-Factor Authentication",
+    },
+    {
+        icon: <Link2 className="size-5 text-primary" />,
+        keyname: "external-identity",
+        pathname: `${SettingsRoute}${SettingsExternalIdentitySubRoute}`,
+        text: "Linked Accounts",
+    },
+    {
+        icon: <Users className="size-5 text-primary" />,
+        keyname: "users",
+        pathname: `${SettingsRoute}${SettingsUserManagementSubRoute}`,
+        requireAdministration: "user_management",
+        text: "User Management",
+    },
+    {
+        icon: <UsersRound className="size-5 text-primary" />,
+        keyname: "groups",
+        pathname: `${SettingsRoute}${SettingsGroupManagementSubRoute}`,
+        requireAdministration: "group_management",
+        text: "Group Management",
     },
     { icon: <X className="size-5 text-destructive" />, keyname: "close", pathname: IndexRoute, text: "Close" },
 ];

@@ -5,12 +5,135 @@
 package authentication
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/authelia/authelia/v4/internal/configuration/schema"
 )
+
+func TestLDAPGetReferral(t *testing.T) {
+	referralChild := func(tag ber.Tag, values ...any) *ber.Packet {
+		packet := &ber.Packet{Identifier: ber.Identifier{Tag: tag}}
+
+		for _, value := range values {
+			packet.Children = append(packet.Children, &ber.Packet{Value: value})
+		}
+
+		return packet
+	}
+
+	referralPacket := func(tag ber.Tag, children ...*ber.Packet) *ber.Packet {
+		return &ber.Packet{Children: []*ber.Packet{{}, {Identifier: ber.Identifier{Tag: tag}, Children: children}}}
+	}
+
+	testCases := []struct {
+		Name     string
+		Have     error
+		Expected string
+		OK       bool
+	}{
+		{
+			Name:     "ShouldReturnReferral",
+			Have:     &ldap.Error{ResultCode: ldap.LDAPResultReferral, Err: errors.New("referral"), Packet: &testBERPacketReferral},
+			Expected: "ldap://192.168.0.1",
+			OK:       true,
+		},
+		{
+			Name:     "ShouldReturnReferralFromWrappedError",
+			Have:     fmt.Errorf("wrapped: %w", &ldap.Error{ResultCode: ldap.LDAPResultReferral, Err: errors.New("referral"), Packet: &testBERPacketReferral}),
+			Expected: "ldap://192.168.0.1",
+			OK:       true,
+		},
+		{
+			Name:     "ShouldSkipChildrenWithOtherTags",
+			Have:     &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: referralPacket(ber.TagObjectDescriptor, referralChild(ber.TagOctetString, "ldap://ignored"), referralChild(ber.TagBitString, "ldap://192.168.0.2"))},
+			Expected: "ldap://192.168.0.2",
+			OK:       true,
+		},
+		{
+			Name:     "ShouldSkipChildrenWithoutValue",
+			Have:     &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: referralPacket(ber.TagObjectDescriptor, referralChild(ber.TagBitString), referralChild(ber.TagBitString, "ldap://192.168.0.3"))},
+			Expected: "ldap://192.168.0.3",
+			OK:       true,
+		},
+		{
+			Name:     "ShouldSkipChildrenWithNonStringValue",
+			Have:     &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: referralPacket(ber.TagObjectDescriptor, referralChild(ber.TagBitString, 42), referralChild(ber.TagBitString, "ldap://192.168.0.4"))},
+			Expected: "ldap://192.168.0.4",
+			OK:       true,
+		},
+		{
+			Name: "ShouldReturnFalseWhenNoChildHasStringValue",
+			Have: &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: referralPacket(ber.TagObjectDescriptor, referralChild(ber.TagBitString, 42), referralChild(ber.TagBitString))},
+		},
+		{
+			Name: "ShouldReturnFalseWhenReferralHasNoChildren",
+			Have: &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: referralPacket(ber.TagObjectDescriptor)},
+		},
+		{
+			Name: "ShouldReturnFalseWhenSecondChildHasOtherTag",
+			Have: &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: referralPacket(ber.TagSequence, referralChild(ber.TagBitString, "ldap://192.168.0.5"))},
+		},
+		{
+			Name: "ShouldReturnFalseWhenPacketHasOneChild",
+			Have: &ldap.Error{ResultCode: ldap.LDAPResultReferral, Packet: &ber.Packet{Children: []*ber.Packet{{}}}},
+		},
+		{
+			Name: "ShouldReturnFalseWhenPacketNil",
+			Have: &ldap.Error{ResultCode: ldap.LDAPResultReferral, Err: errors.New("referral")},
+		},
+		{
+			Name: "ShouldReturnFalseWhenResultCodeNotReferral",
+			Have: &ldap.Error{ResultCode: ldap.LDAPResultBusy, Err: errors.New("busy"), Packet: &testBERPacketReferral},
+		},
+		{
+			Name: "ShouldReturnFalseWhenNotLDAPError",
+			Have: errors.New("not an ldap error"),
+		},
+		{
+			Name: "ShouldReturnFalseWhenNil",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			referral, ok := ldapGetReferral(tc.Have)
+
+			assert.Equal(t, tc.Expected, referral)
+			assert.Equal(t, tc.OK, ok)
+		})
+	}
+}
+
+func TestGetFieldNames(t *testing.T) {
+	type fields struct {
+		First  string `koanf:"first"`
+		Second string `koanf:"second"`
+		Number int    `koanf:"number"`
+	}
+
+	testCases := []struct {
+		Name     string
+		Have     any
+		Expected []string
+	}{
+		{Name: "ShouldReturnNonEmptyStringAndOtherFields", Have: fields{First: "a"}, Expected: []string{"first", "number"}},
+		{Name: "ShouldReturnAllFields", Have: fields{First: "a", Second: "b", Number: 1}, Expected: []string{"first", "second", "number"}},
+		{Name: "ShouldDereferencePointer", Have: &fields{Second: "b"}, Expected: []string{"second", "number"}},
+		{Name: "ShouldReturnTagsOfConfiguredAttributes", Have: schema.AuthenticationBackendLDAPAttributes{Username: "uid", Mail: "mail"}, Expected: []string{"username", "mail", "extra"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			assert.Equal(t, tc.Expected, getFieldNames(tc.Have))
+		})
+	}
+}
 
 func TestLDAPGetDiscoveryFromLDAPEntryNil(t *testing.T) {
 	discovery := ldapGetDiscoveryFromLDAPEntry(nil)
@@ -358,6 +481,66 @@ func TestFmtLDAPVersions(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.expected, fmtLDAPVersions(tc.versions))
+		})
+	}
+}
+
+func TestLDAPIsActiveDirectoryPasswordChangeRequired(t *testing.T) {
+	testCases := []struct {
+		name     string
+		have     error
+		expected bool
+	}{
+		{
+			"ShouldNotDetectANilError",
+			nil,
+			false,
+		},
+		{
+			"ShouldNotDetectAnErrorWhichIsNotAnLDAPError",
+			errors.New("authentication failed"),
+			false,
+		},
+		{
+			"ShouldDetectPasswordMustChange",
+			&ldap.Error{ResultCode: ldap.LDAPResultInvalidCredentials, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 773, v1db1")},
+			true,
+		},
+		{
+			"ShouldDetectPasswordExpired",
+			&ldap.Error{ResultCode: ldap.LDAPResultInvalidCredentials, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 532, v1db1")},
+			true,
+		},
+		{
+			"ShouldDetectAWrappedError",
+			fmt.Errorf("error occurred performing bind: %w", &ldap.Error{ResultCode: ldap.LDAPResultInvalidCredentials, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 773, v1db1")}),
+			true,
+		},
+		{
+			"ShouldNotDetectAnIncorrectPassword",
+			&ldap.Error{ResultCode: ldap.LDAPResultInvalidCredentials, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 52e, v1db1")},
+			false,
+		},
+		{
+			"ShouldNotDetectADisabledAccount",
+			&ldap.Error{ResultCode: ldap.LDAPResultInvalidCredentials, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 533, v1db1")},
+			false,
+		},
+		{
+			"ShouldNotDetectACodeWithoutTheDataPrefix",
+			&ldap.Error{ResultCode: ldap.LDAPResultInvalidCredentials, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error")},
+			false,
+		},
+		{
+			"ShouldNotDetectTheCodeUnderAnotherResultCode",
+			&ldap.Error{ResultCode: ldap.LDAPResultUnwillingToPerform, Err: errors.New("80090308: LdapErr: DSID-0C0903A9, comment: AcceptSecurityContext error, data 773, v1db1")},
+			false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, ldapIsActiveDirectoryPasswordChangeRequired(tc.have))
 		})
 	}
 }

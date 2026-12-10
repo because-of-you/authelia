@@ -7,6 +7,7 @@ package authentication
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"testing"
 	"time"
@@ -29,6 +30,88 @@ func TestNewLDAPUserProvider(t *testing.T) {
 	provider := NewLDAPUserProvider(schema.AuthenticationBackend{LDAP: &schema.AuthenticationBackendLDAP{}}, nil)
 
 	assert.NotNil(t, provider)
+}
+
+func TestNewLDAPUserProviderPasswordWrites(t *testing.T) {
+	const warning = "Your LDAP server implementation may not support a method for password hashing known to Authelia, it's strongly recommended you ensure your directory server hashes the password attribute when users reset their password via Authelia."
+
+	testCases := []struct {
+		Name     string
+		Disable  bool
+		Options  []LDAPUserProviderOption
+		Expected bool
+	}{
+		{
+			Name:     "ShouldWarnAboutHashingWhenResetEnabledWithoutUserManagement",
+			Options:  []LDAPUserProviderOption{WithAdminPasswordWrites(false)},
+			Expected: false,
+		},
+		{
+			Name:     "ShouldWarnAboutHashingWhenResetEnabledWithUserManagement",
+			Options:  []LDAPUserProviderOption{WithAdminPasswordWrites(true)},
+			Expected: false,
+		},
+		{
+			Name:     "ShouldNotWarnAboutHashingWhenResetDisabledWithoutUserManagement",
+			Disable:  true,
+			Options:  []LDAPUserProviderOption{WithAdminPasswordWrites(false)},
+			Expected: true,
+		},
+		{
+			Name:     "ShouldWarnAboutHashingWhenResetDisabledWithUserManagement",
+			Disable:  true,
+			Options:  []LDAPUserProviderOption{WithAdminPasswordWrites(true)},
+			Expected: false,
+		},
+		{
+			Name:     "ShouldNotWarnAboutHashingWhenResetDisabledWithoutOptions",
+			Disable:  true,
+			Expected: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			provider := NewLDAPUserProvider(schema.AuthenticationBackend{
+				PasswordReset: schema.AuthenticationBackendPasswordReset{Disable: tc.Disable},
+				LDAP:          &schema.AuthenticationBackendLDAP{Implementation: schema.LDAPImplementationCustom},
+			}, nil, tc.Options...)
+
+			assert.Equal(t, tc.Expected, provider.passwordWritesDisabled)
+
+			logger := logrus.New()
+			logger.SetOutput(io.Discard)
+
+			hook := test.NewLocal(logger)
+
+			factory := NewMockLDAPClientFactory(ctrl)
+			client := NewMockLDAPClient(ctrl)
+
+			provider.log = logger
+			provider.factory = factory
+
+			gomock.InOrder(
+				factory.EXPECT().Initialize().Return(nil),
+				factory.EXPECT().GetClient(gomock.Any()).Return(client, nil),
+				client.EXPECT().Discovery().Return(LDAPDiscovery{Successful: true, LDAPVersion: []int{3}}),
+				factory.EXPECT().ReleaseClient(client).Return(nil),
+			)
+
+			require.NoError(t, provider.StartupCheck())
+
+			var warned bool
+
+			for _, entry := range hook.AllEntries() {
+				if entry.Level == logrus.WarnLevel && entry.Message == warning {
+					warned = true
+				}
+			}
+
+			assert.Equal(t, !tc.Expected, warned)
+		})
+	}
 }
 
 func TestShouldCreateRawConnectionWhenSchemeIsLDAP(t *testing.T) {
@@ -3581,6 +3664,203 @@ func TestShouldUpdateUserPassword(t *testing.T) {
 
 	err = provider.UpdatePassword("john", "password")
 	require.NoError(t, err)
+}
+
+func TestShouldClearExtraAttribute(t *testing.T) {
+	testCases := []struct {
+		name string
+		have error
+		err  string
+	}{
+		{"ShouldClearTheAttribute", nil, ""},
+		{"ShouldSucceedWhenTheAttributeIsAlreadyAbsent", ldap.NewError(ldap.LDAPResultNoSuchAttribute, fmt.Errorf("no such attribute")), ""},
+		{"ShouldErrorWhenTheBindUserCantWriteTheAttribute", ldap.NewError(ldap.LDAPResultInsufficientAccessRights, fmt.Errorf("insufficient access")), "unable to clear attribute 'pwd_reset' for user 'john'. Cause: LDAP Result Code 50 \"Insufficient Access Rights\": insufficient access"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			testShouldClearExtraAttribute(t, tc.have, tc.err)
+		})
+	}
+}
+
+func testShouldClearExtraAttribute(t *testing.T, have error, expected string) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	config := &schema.AuthenticationBackendLDAP{
+		Address:  testLDAPAddress,
+		User:     "cn=admin,dc=example,dc=com",
+		Password: "password",
+		Attributes: schema.AuthenticationBackendLDAPAttributes{
+			Username:    "uid",
+			Mail:        "mail",
+			DisplayName: "displayName",
+			MemberOf:    "memberOf",
+			Extra: map[string]schema.AuthenticationBackendLDAPAttributesAttribute{
+				"pwdReset": {Name: "pwd_reset", AuthenticationBackendExtraAttribute: schema.AuthenticationBackendExtraAttribute{ValueType: "string"}},
+			},
+		},
+		UsersFilter:       "uid={input}",
+		AdditionalUsersDN: "ou=users",
+		BaseDN:            "dc=example,dc=com",
+	}
+
+	mockDialer := NewMockLDAPClientDialer(ctrl)
+
+	mockClient := NewMockLDAPClient(ctrl)
+
+	dialURL := mockDialer.EXPECT().DialURL("ldap://127.0.0.1:389", gomock.Any()).Return(mockClient, nil)
+
+	setTimeout := mockClient.EXPECT().SetTimeout(gomock.Eq(time.Second * 0))
+
+	provider := NewLDAPUserProviderWithFactory(config, false, NewStandardLDAPClientFactory(config, nil, mockDialer))
+
+	modifyRequest := ldap.NewModifyRequest(
+		"uid=test,dc=example,dc=com",
+		nil,
+	)
+
+	modifyRequest.Delete("pwdReset", nil)
+
+	dialURLOIDs := mockDialer.EXPECT().DialURL("ldap://127.0.0.1:389", gomock.Any()).Return(mockClient, nil)
+
+	setTimeoutOIDs := mockClient.EXPECT().SetTimeout(gomock.Eq(time.Second * 0))
+
+	clientBindOIDs := mockClient.EXPECT().
+		Bind(gomock.Eq("cn=admin,dc=example,dc=com"), gomock.Eq("password")).
+		Return(nil)
+
+	searchOIDs := mockClient.EXPECT().
+		Search(NewExtendedSearchRequestMatcher("(objectClass=*)", "", ldap.ScopeBaseObject, ldap.NeverDerefAliases, false, []string{ldapObjectClassAttribute, ldapSupportedLDAPVersionAttribute, ldapSupportedExtensionAttribute, ldapSupportedControlAttribute, ldapSupportedFeaturesAttribute, ldapSupportedSASLMechanismsAttribute, ldapVendorNameAttribute, ldapVendorVersionAttribute, ldapDomainFunctionalityAttribute, ldapForestFunctionalityAttribute})).
+		Return(&ldap.SearchResult{
+			Entries: []*ldap.Entry{
+				{
+					DN: "",
+					Attributes: []*ldap.EntryAttribute{
+						{
+							Name:   ldapSupportedExtensionAttribute,
+							Values: []string{},
+						},
+						{
+							Name:   ldapSupportedControlAttribute,
+							Values: []string{},
+						},
+					},
+				},
+			},
+		}, nil)
+
+	dseSearch := mockClient.EXPECT().
+		Search(NewExtendedSearchRequestMatcher("(objectClass=*)", "", ldap.ScopeBaseObject, ldap.NeverDerefAliases, false, []string{ldapObjectClassAttribute, ldapSupportedLDAPVersionAttribute, ldapSupportedExtensionAttribute, ldapSupportedControlAttribute, ldapSupportedFeaturesAttribute, ldapSupportedSASLMechanismsAttribute, ldapVendorNameAttribute, ldapVendorVersionAttribute, ldapDomainFunctionalityAttribute, ldapForestFunctionalityAttribute})).
+		Return(&ldap.SearchResult{
+			Entries: []*ldap.Entry{
+				{
+					DN: "",
+					Attributes: []*ldap.EntryAttribute{
+						{
+							Name:   ldapSupportedExtensionAttribute,
+							Values: []string{},
+						},
+						{
+							Name:   ldapSupportedControlAttribute,
+							Values: []string{},
+						},
+					},
+				},
+			},
+		}, nil)
+
+	clientCloseOIDs := mockClient.EXPECT().Close()
+
+	clientBind := mockClient.EXPECT().
+		Bind(gomock.Eq("cn=admin,dc=example,dc=com"), gomock.Eq("password")).
+		Return(nil)
+
+	clientClose := mockClient.EXPECT().Close()
+
+	searchProfile := mockClient.EXPECT().
+		Search(gomock.Any()).
+		Return(&ldap.SearchResult{
+			Entries: []*ldap.Entry{
+				{
+					DN: "uid=test,dc=example,dc=com",
+					Attributes: []*ldap.EntryAttribute{
+						{
+							Name:   "displayName",
+							Values: []string{"John Doe"},
+						},
+						{
+							Name:   "mail",
+							Values: []string{"test@example.com"},
+						},
+						{
+							Name:   "uid",
+							Values: []string{"John"},
+						},
+					},
+				},
+			},
+		}, nil)
+
+	modify := mockClient.EXPECT().
+		ModifyWithResult(modifyRequest).
+		Return(&ldap.ModifyResult{}, have)
+
+	gomock.InOrder(dialURLOIDs, setTimeoutOIDs, searchOIDs, clientBindOIDs, clientCloseOIDs, dialURL, setTimeout, dseSearch, clientBind, searchProfile, modify, clientClose)
+
+	err := provider.StartupCheck()
+	require.NoError(t, err)
+
+	err = provider.ClearExtraAttribute("john", "pwd_reset")
+
+	if expected == "" {
+		require.NoError(t, err)
+	} else {
+		require.EqualError(t, err, expected)
+	}
+}
+
+func TestShouldNotClearAnExtraAttributeWhichIsNotConfigured(t *testing.T) {
+	config := &schema.AuthenticationBackendLDAP{
+		Address:  testLDAPAddress,
+		User:     "cn=admin,dc=example,dc=com",
+		Password: "password",
+		Attributes: schema.AuthenticationBackendLDAPAttributes{
+			Username: "uid",
+			Extra: map[string]schema.AuthenticationBackendLDAPAttributesAttribute{
+				"pwdReset": {Name: "pwd_reset", AuthenticationBackendExtraAttribute: schema.AuthenticationBackendExtraAttribute{ValueType: "string"}},
+			},
+		},
+		UsersFilter:       "uid={input}",
+		AdditionalUsersDN: "ou=users",
+		BaseDN:            "dc=example,dc=com",
+	}
+
+	provider := NewLDAPUserProviderWithFactory(config, false, NewStandardLDAPClientFactory(config, nil, nil))
+
+	testCases := []struct {
+		name      string
+		attribute string
+		err       string
+	}{
+		{
+			"ShouldErrorOnAnUnknownAttribute",
+			"nonexistent",
+			"unable to clear attribute 'nonexistent' as it is not a configured extra attribute",
+		},
+		{
+			"ShouldErrorOnTheDirectoryAttributeNameWhenItIsRenamed",
+			"pwdReset",
+			"unable to clear attribute 'pwdReset' as it is not a configured extra attribute",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.EqualError(t, provider.ClearExtraAttribute("john", tc.attribute), tc.err)
+		})
+	}
 }
 
 func TestShouldUpdateUserPasswordMSAD(t *testing.T) {

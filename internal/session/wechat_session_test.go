@@ -13,8 +13,8 @@ import (
 )
 
 func TestWeChatIsOneFactorAndHasItsOwnAMR(t *testing.T) {
-	s := NewDefaultUserSession()
-	s.SetOneFactorWeChat(time.Unix(1700000000, 0), &authentication.UserDetails{Username: "alice", Groups: []string{"staff"}})
+	s := NewUserSession("alice")
+	s.SetOneFactorWeChat(time.Unix(1700000000, 0))
 	if got := s.AuthenticationLevel(false); got != authentication.OneFactor {
 		t.Fatalf("expected one factor, got %v", got)
 	}
@@ -26,7 +26,17 @@ func TestWeChatIsOneFactorAndHasItsOwnAMR(t *testing.T) {
 	if !parsed.WeChat || !parsed.FactorPossession() || parsed.MultiFactorAuthentication() {
 		t.Fatalf("invalid AMR round trip: %+v", parsed)
 	}
-	if s.Username != "alice" || len(s.Groups) != 1 || s.Groups[0] != "staff" {
-		t.Fatalf("missing user details: %+v", s)
+	s.WeChatBrowserBinding = "browser-binding"
+	s.WeChatAppID, s.WeChatOpenID = "wx-test", "open-id"
+	encoded, err := s.MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loaded UserSession
+	if _, err = loaded.UnmarshalMsg(encoded); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Username != "alice" || !loaded.AuthenticationMethodRefs.WeChat || loaded.WeChatBrowserBinding != s.WeChatBrowserBinding || loaded.WeChatAppID != s.WeChatAppID || loaded.WeChatOpenID != s.WeChatOpenID {
+		t.Fatal("WeChat session did not survive storage")
 	}
 }

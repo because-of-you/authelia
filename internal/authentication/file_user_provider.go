@@ -8,11 +8,11 @@ import (
 	_ "embed" // Embed the users_database.template files.
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/go-crypt/crypt/algorithm"
 	"github.com/go-crypt/crypt/algorithm/argon2"
@@ -20,6 +20,7 @@ import (
 	"github.com/go-crypt/crypt/algorithm/pbkdf2"
 	"github.com/go-crypt/crypt/algorithm/scrypt"
 	"github.com/go-crypt/crypt/algorithm/shacrypt"
+	"github.com/sirupsen/logrus"
 
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
 	"github.com/authelia/authelia/v4/internal/expression"
@@ -29,20 +30,56 @@ import (
 
 // FileUserProvider is a provider reading details from a file.
 type FileUserProvider struct {
-	config        *schema.AuthenticationBackendFile
-	hash          algorithm.Hash
-	database      FileUserProviderDatabase
-	mutex         sync.Mutex
-	timeoutReload time.Time
+	config   *schema.AuthenticationBackendFile
+	hash     algorithm.Hash
+	database FileUserProviderDatabase
+	mutex    sync.Mutex
+
+	log *logrus.Entry
+
+	Management UserManagementProvider
+}
+
+// ListGroups returns a list of all group names.
+func (p *FileUserProvider) ListGroups() ([]string, error) {
+	if p.Management == nil {
+		return nil, fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.ListGroups()
+}
+
+// DeleteGroup deletes a group.
+func (p *FileUserProvider) DeleteGroup(group string) error {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.DeleteGroup(group)
+}
+
+// AddGroup creates a new group.
+func (p *FileUserProvider) AddGroup(newGroup string) error {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.AddGroup(newGroup)
 }
 
 // NewFileUserProvider creates a new instance of FileUserProvider.
 func NewFileUserProvider(config *schema.AuthenticationBackendFile) (provider *FileUserProvider) {
-	return &FileUserProvider{
-		config:        config,
-		timeoutReload: time.Now().Add(-1 * time.Second),
-		database:      NewFileUserDatabase(config.Path, config.Search.Email, config.Search.CaseInsensitive, getExtra(config)),
+	provider = &FileUserProvider{
+		config:   config,
+		database: NewFileUserDatabase(config.Path, config.Search.Email, config.Search.CaseInsensitive, getExtra(config)),
+		log:      logging.Logger().WithFields(map[string]any{"provider": "file"}),
 	}
+
+	provider.Management = &FileUserManagement{
+		provider: provider,
+	}
+
+	return provider
 }
 
 func getExtra(config *schema.AuthenticationBackendFile) (extra map[string]expression.ExtraAttribute) {
@@ -57,30 +94,20 @@ func getExtra(config *schema.AuthenticationBackendFile) (extra map[string]expres
 	return extra
 }
 
-// Reload the database.
+// Reload the database when the content of the file differs from the content last loaded or written by the provider.
 func (p *FileUserProvider) Reload() (reloaded bool, err error) {
-	now := time.Now()
-
 	p.mutex.Lock()
 
 	defer p.mutex.Unlock()
 
-	if now.Before(p.timeoutReload) {
-		return false, &errReload{err: ErrWatcherCooldown}
-	}
-
-	switch err = p.database.Load(); {
+	switch reloaded, err = p.database.Reload(); {
 	case err == nil:
-		p.setTimeoutReload(now)
+		return reloaded, nil
 	case errors.Is(err, ErrWatcherNoContent):
 		return false, &errReload{err: err}
 	default:
 		return false, &errReload{err: fmt.Errorf("failed to reload: %w", err), critical: true}
 	}
-
-	p.setTimeoutReload(now)
-
-	return true, nil
 }
 
 // Close implements the UserProvider interface.
@@ -103,7 +130,7 @@ func (p *FileUserProvider) CheckUserPassword(username string, password string) (
 	return details.Password.MatchAdvanced(password)
 }
 
-// GetDetails retrieve the groups a user belongs to.
+// GetDetails retrieves a user's information, excluding disabled users.
 func (p *FileUserProvider) GetDetails(username string) (details *UserDetails, err error) {
 	var d FileUserDatabaseUserDetails
 
@@ -116,6 +143,47 @@ func (p *FileUserProvider) GetDetails(username string) (details *UserDetails, er
 	}
 
 	return d.ToUserDetails(), nil
+}
+
+// GetUser retrieves a user's information, including disabled users.
+func (p *FileUserProvider) GetUser(username string) (details *UserDetailsExtended, err error) {
+	var d FileUserDatabaseUserDetails
+
+	if d, err = p.database.GetUserDetails(username); err != nil {
+		return nil, err
+	}
+
+	return d.ToExtendedUserDetails(), nil
+}
+
+// ListUsers returns a list of all users and their attributes.
+func (p *FileUserProvider) ListUsers() (userList []UserDetailsExtended, err error) {
+	p.mutex.Lock()
+
+	if err = p.reloadChangedLocked(); err != nil {
+		p.mutex.Unlock()
+
+		return nil, fmt.Errorf("failed to reload user database: %w", err)
+	}
+
+	allUsers := p.database.GetAllUsers()
+
+	p.mutex.Unlock()
+
+	userList = make([]UserDetailsExtended, 0, len(allUsers))
+
+	for _, details := range allUsers {
+		extendedDetails := details.ToExtendedUserDetails()
+		userList = append(userList, *extendedDetails)
+	}
+
+	return userList, nil
+}
+
+// GetDetailsCached is used to get a user's information from the cache if available. The file provider has no cache so
+// this is identical to GetDetails.
+func (p *FileUserProvider) GetDetailsCached(username string) (details *UserDetails, err error) {
+	return p.GetDetails(username)
 }
 
 // GetDetailsExtended implements the UserProvider interface.
@@ -133,8 +201,27 @@ func (p *FileUserProvider) GetDetailsExtended(username string) (details *UserDet
 	return d.ToExtendedUserDetails(), nil
 }
 
-// UpdatePassword update the password of the given user.
+// GetDetailsExtendedCached is used to get a user's extended information from the cache if available. The file provider
+// has no cache so this is identical to GetDetailsExtended.
+func (p *FileUserProvider) GetDetailsExtendedCached(username string) (details *UserDetailsExtended, err error) {
+	return p.GetDetailsExtended(username)
+}
+
+// UpdatePassword updates the password of the given user.
 func (p *FileUserProvider) UpdatePassword(username string, newPassword string) (err error) {
+	var digest algorithm.Digest
+
+	if digest, err = p.hash.Hash(newPassword); err != nil {
+		return err
+	}
+
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if err = p.reloadChangedLocked(); err != nil {
+		return err
+	}
+
 	var details FileUserDatabaseUserDetails
 
 	if details, err = p.database.GetUserDetails(username); err != nil {
@@ -145,30 +232,12 @@ func (p *FileUserProvider) UpdatePassword(username string, newPassword string) (
 		return ErrUserNotFound
 	}
 
-	var digest algorithm.Digest
-
-	if digest, err = p.hash.Hash(newPassword); err != nil {
-		return err
-	}
-
 	details.Password = schema.NewPasswordDigest(digest)
 
-	p.database.SetUserDetails(details.Username, &details)
-
-	p.mutex.Lock()
-
-	p.setTimeoutReload(time.Now())
-
-	p.mutex.Unlock()
-
-	if err = p.database.Save(); err != nil {
-		return err
-	}
-
-	return nil
+	return p.replaceUserLocked(details)
 }
 
-// ChangePassword implements the UserProvider interface.
+// ChangePassword validates the old password then changes the password of the given user.
 func (p *FileUserProvider) ChangePassword(username string, oldPassword string, newPassword string) (err error) {
 	var details FileUserDatabaseUserDetails
 
@@ -188,7 +257,7 @@ func (p *FileUserProvider) ChangePassword(username string, oldPassword string, n
 		return ErrPasswordWeak
 	}
 
-	oldPasswordCorrect, err := p.CheckUserPassword(username, oldPassword)
+	oldPasswordCorrect, err := details.Password.MatchAdvanced(oldPassword)
 	if err != nil {
 		return ErrAuthenticationFailed
 	}
@@ -203,17 +272,113 @@ func (p *FileUserProvider) ChangePassword(username string, oldPassword string, n
 		return fmt.Errorf("%w : %v", ErrOperationFailed, err)
 	}
 
-	details.Password = schema.NewPasswordDigest(digest)
-
-	p.database.SetUserDetails(details.Username, &details)
-
 	p.mutex.Lock()
+	defer p.mutex.Unlock()
 
-	p.setTimeoutReload(time.Now())
+	if err = p.reloadChangedLocked(); err != nil {
+		return fmt.Errorf("%w : %v", ErrOperationFailed, err)
+	}
 
-	p.mutex.Unlock()
+	var current FileUserDatabaseUserDetails
 
-	if err = p.database.Save(); err != nil {
+	if current, err = p.database.GetUserDetails(username); err != nil {
+		return fmt.Errorf("%w : %v", ErrUserNotFound, err)
+	}
+
+	if current.Disabled {
+		return ErrUserNotFound
+	}
+
+	if current.Password.Encode() != details.Password.Encode() {
+		return ErrIncorrectPassword
+	}
+
+	current.Password = schema.NewPasswordDigest(digest)
+
+	if err = p.replaceUserLocked(current); err != nil {
+		return fmt.Errorf("%w : %v", ErrOperationFailed, err)
+	}
+
+	return nil
+}
+
+// AddUser creates a new user in the file database.
+func (p *FileUserProvider) AddUser(userData *UserDetailsExtended) (err error) {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.AddUser(userData)
+}
+
+// UpdateUserWithMask updates the fields of a user identified by updateMask.
+func (p *FileUserProvider) UpdateUserWithMask(username string, userData *UserDetailsExtended, updateMask []string) (err error) {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.UpdateUserWithMask(username, userData, updateMask)
+}
+
+// GetRequiredAttributes returns the attributes required to create a user.
+func (p *FileUserProvider) GetRequiredAttributes() []string {
+	if p.Management == nil {
+		return []string{}
+	}
+
+	return p.Management.GetRequiredAttributes()
+}
+
+// IsExtraAttribute returns true if fieldName is a configured extra attribute.
+func (p *FileUserProvider) IsExtraAttribute(fieldName string) bool {
+	_, exists := p.config.ExtraAttributes[fieldName]
+	return exists
+}
+
+// GetSupportedAttributes returns the attributes supported for user creation and update.
+func (p *FileUserProvider) GetSupportedAttributes() map[string]UserManagementAttributeMetadata {
+	if p.Management == nil {
+		return map[string]UserManagementAttributeMetadata{}
+	}
+
+	return p.Management.GetSupportedAttributes()
+}
+
+// DeleteUser deletes a user from the file database.
+func (p *FileUserProvider) DeleteUser(username string) (err error) {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.DeleteUser(username)
+}
+
+// ClearExtraAttribute implements the UserProvider interface.
+func (p *FileUserProvider) ClearExtraAttribute(username string, attribute string) (err error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	if err = p.reloadChangedLocked(); err != nil {
+		return fmt.Errorf("%w : %v", ErrOperationFailed, err)
+	}
+
+	var details FileUserDatabaseUserDetails
+
+	if details, err = p.database.GetUserDetails(username); err != nil {
+		return fmt.Errorf("%w : %v", ErrUserNotFound, err)
+	}
+
+	if details.Disabled {
+		return ErrUserNotFound
+	}
+
+	if _, ok := details.Extra[attribute]; !ok {
+		return nil
+	}
+
+	delete(details.Extra, attribute)
+
+	if err = p.replaceUserLocked(details); err != nil {
 		return fmt.Errorf("%w : %v", ErrOperationFailed, err)
 	}
 
@@ -236,15 +401,49 @@ func (p *FileUserProvider) StartupCheck() (err error) {
 		p.database = NewFileUserDatabase(p.config.Path, p.config.Search.Email, p.config.Search.CaseInsensitive, getExtra(p.config))
 	}
 
-	if err = p.database.Load(); err != nil {
-		return err
+	return p.database.Load()
+}
+
+// ValidateUserData validates the userDetails struct contains all the required fields for new users.
+func (p *FileUserProvider) ValidateUserData(userData *UserDetailsExtended) error {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.ValidateUserData(userData)
+}
+
+// ValidatePartialUpdate validates data for partial updates (PATCH with field mask).
+func (p *FileUserProvider) ValidatePartialUpdate(userData *UserDetailsExtended, updateMask []string) error {
+	if p.Management == nil {
+		return fmt.Errorf("user management is not configured for this provider")
+	}
+
+	return p.Management.ValidatePartialUpdate(userData, updateMask)
+}
+
+func (p *FileUserProvider) reloadChangedLocked() (err error) {
+	if _, err = p.database.Reload(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("failed to reload the changed authentication database: %w", err)
 	}
 
 	return nil
 }
 
-func (p *FileUserProvider) setTimeoutReload(now time.Time) {
-	p.timeoutReload = now.Add(time.Second / 2)
+func (p *FileUserProvider) replaceUserLocked(details FileUserDatabaseUserDetails) (err error) {
+	users := p.database.GetAllUsers()
+
+	users[details.Username] = details
+
+	return p.database.Replace(users)
+}
+
+func (p *FileUserProvider) deleteUserLocked(username string) (err error) {
+	users := p.database.GetAllUsers()
+
+	delete(users, username)
+
+	return p.database.Replace(users)
 }
 
 // NewFileCryptoHashFromConfig returns a crypt.Hash given a valid configuration.

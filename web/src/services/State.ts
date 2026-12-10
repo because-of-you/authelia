@@ -17,6 +17,7 @@ export interface AutheliaState {
     factor_knowledge: boolean;
     wechat_enabled?: boolean;
     default_redirection_url?: string;
+    password_change_required?: boolean;
 }
 
 export async function getState(): Promise<AutheliaState> {

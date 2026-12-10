@@ -19,9 +19,11 @@ type AuthenticationBackend struct {
 	RefreshInterval RefreshIntervalDuration `koanf:"refresh_interval" yaml:"refresh_interval,omitempty" toml:"refresh_interval,omitempty" json:"refresh_interval,omitempty" jsonschema:"default=5 minutes,title=Refresh Interval" jsonschema_description:"How frequently the user details are refreshed from the backend."`
 
 	// The file authentication backend configuration.
-	File          *AuthenticationBackendFile          `koanf:"file" yaml:"file,omitempty" toml:"file,omitempty" json:"file,omitempty" jsonschema:"title=File Backend" jsonschema_description:"The file authentication backend configuration."`
-	LDAP          *AuthenticationBackendLDAP          `koanf:"ldap" yaml:"ldap,omitempty" toml:"ldap,omitempty" json:"ldap,omitempty" jsonschema:"title=LDAP Backend" jsonschema_description:"The LDAP authentication backend configuration."`
-	WeChatStorage *AuthenticationBackendWeChatStorage `koanf:"wechat_storage" yaml:"wechat_storage,omitempty" toml:"wechat_storage,omitempty" json:"wechat_storage,omitempty"`
+	File *AuthenticationBackendFile `koanf:"file" yaml:"file,omitempty" toml:"file,omitempty" json:"file,omitempty" jsonschema:"title=File Backend" jsonschema_description:"The file authentication backend configuration."`
+	LDAP *AuthenticationBackendLDAP `koanf:"ldap" yaml:"ldap,omitempty" toml:"ldap,omitempty" json:"ldap,omitempty" jsonschema:"title=LDAP Backend" jsonschema_description:"The LDAP authentication backend configuration."`
+
+	ExternalIdentity *AuthenticationBackendExternalIdentity `koanf:"external_identity" yaml:"external_identity,omitempty" toml:"external_identity,omitempty" json:"external_identity,omitempty" jsonschema:"title=External Identity" jsonschema_description:"The external identity configuration."`
+	WeChatStorage    *AuthenticationBackendWeChatStorage    `koanf:"wechat_storage" yaml:"wechat_storage,omitempty" toml:"wechat_storage,omitempty" json:"wechat_storage,omitempty"`
 }
 
 // AuthenticationBackendWeChatStorage selects the directory in the configured Authelia storage.
@@ -32,6 +34,9 @@ type AuthenticationBackendWeChatStorage struct {
 // AuthenticationBackendPasswordChange represents the configuration related to password reset functionality.
 type AuthenticationBackendPasswordChange struct {
 	Disable bool `koanf:"disable" yaml:"disable" toml:"disable" json:"disable" jsonschema:"default=false,title=Disable" jsonschema_description:"Disables the Password Change option."`
+
+	RequiredAttribute string `koanf:"required_attribute" yaml:"required_attribute,omitempty" toml:"required_attribute,omitempty" json:"required_attribute,omitempty" jsonschema:"title=Required Attribute" jsonschema_description:"The name of a user attribute which, when true, requires the user change their password before they can authenticate."`
+	ClearAttribute    string `koanf:"clear_attribute" yaml:"clear_attribute,omitempty" toml:"clear_attribute,omitempty" json:"clear_attribute,omitempty" jsonschema:"title=Clear Attribute" jsonschema_description:"The name of an extra attribute which is cleared from the authentication backend after a required password change."`
 }
 
 // AuthenticationBackendPasswordReset represents the configuration related to password reset functionality.
@@ -54,7 +59,14 @@ type AuthenticationBackendFile struct {
 
 	Search AuthenticationBackendFileSearch `koanf:"search" yaml:"search,omitempty" toml:"search,omitempty" json:"search,omitempty" jsonschema:"title=Search" jsonschema_description:"Configures the user searching behavior."`
 
+	UserManagement AuthenticationBackendFileUserManagement `koanf:"user_management" yaml:"user_management,omitempty" toml:"user_management,omitempty" json:"user_management,omitempty" jsonschema:"title=User Management" jsonschema_description:"The File User Management properties."`
+
 	ExtraAttributes map[string]AuthenticationBackendExtraAttribute `koanf:"extra_attributes" yaml:"extra_attributes,omitempty" toml:"extra_attributes,omitempty" json:"extra_attributes,omitempty" jsonschema:"title=Extra Attributes" jsonschema_description:"Configures the extra attributes available in expressions and other areas of Authelia."`
+}
+
+// AuthenticationBackendFileUserManagement represents the user management configuration for the file authentication backend.
+type AuthenticationBackendFileUserManagement struct {
+	RequiredAttributes []string `koanf:"required_attributes" yaml:"required_attributes,omitempty" toml:"required_attributes,omitempty" json:"required_attributes,omitempty" jsonschema:"title=Required Attributes" jsonschema_description:"The attributes required for new users."`
 }
 
 // AuthenticationBackendExtraAttribute represents the configuration of an extra user attribute.
@@ -166,11 +178,27 @@ type AuthenticationBackendLDAP struct {
 
 	Attributes AuthenticationBackendLDAPAttributes `koanf:"attributes" yaml:"attributes,omitempty" toml:"attributes,omitempty" json:"attributes,omitempty" jsonschema:"title=Attributes" jsonschema_description:"The LDAP directory server attributes."`
 
+	UserManagement AuthenticationBackendLDAPUserManagement `koanf:"user_management" yaml:"user_management,omitempty" toml:"user_management,omitempty" json:"user_management,omitempty" jsonschema:"title=User Management" jsonschema_description:"The LDAP User Management properties."`
+
 	PermitReferrals           bool `koanf:"permit_referrals" yaml:"permit_referrals" toml:"permit_referrals" json:"permit_referrals" jsonschema:"default=false,title=Permit Referrals" jsonschema_description:"Enables chasing LDAP referrals."`
 	PermitUnauthenticatedBind bool `koanf:"permit_unauthenticated_bind" yaml:"permit_unauthenticated_bind" toml:"permit_unauthenticated_bind" json:"permit_unauthenticated_bind" jsonschema:"default=false,title=Permit Unauthenticated Bind" jsonschema_description:"Enables omission of the password to perform an unauthenticated bind."`
 
 	User     string `koanf:"user" yaml:"user,omitempty" toml:"user,omitempty" json:"user,omitempty" jsonschema:"title=User" jsonschema_description:"The user distinguished name for LDAP binding."`
 	Password string `koanf:"password" yaml:"password,omitempty" toml:"password,omitempty" json:"password,omitempty" jsonschema:"title=Password" jsonschema_description:"The password for LDAP authenticated binding."`
+}
+
+// AuthenticationBackendLDAPUserManagement represents the user management configuration for the LDAP authentication backend.
+type AuthenticationBackendLDAPUserManagement struct {
+	CreatedUsersDN  string `koanf:"created_users_dn" yaml:"created_users_dn,omitempty" toml:"created_users_dn,omitempty" json:"created_users_dn,omitempty" jsonschema:"default='',title=Created Users Distinguished Name" jsonschema_description:"The additional distinguished name for created users."`
+	CreatedGroupsDN string `koanf:"created_groups_dn" yaml:"created_groups_dn,omitempty" toml:"created_groups_dn,omitempty" json:"created_groups_dn,omitempty" jsonschema:"default='',title=Created Groups Distinguished Name" jsonschema_description:"The additional distinguished name for created groups."`
+
+	CreatedUsersRDNAttribute string `koanf:"created_users_rdn_attribute" yaml:"created_users_rdn_attribute,omitempty" toml:"created_users_rdn_attribute,omitempty" json:"created_users_rdn_attribute,omitempty" jsonschema:"default='',title=Created Users Relative Distinguished Name Attribute" jsonschema_description:"The value to use for the user's relative distinguished name attribute."`
+	CreatedUsersRDNFormat    string `koanf:"created_users_rdn_format" yaml:"created_users_rdn_format,omitempty" toml:"created_users_rdn_format,omitempty" json:"created_users_rdn_format,omitempty" jsonschema:"default='',title=Created Users Relative Distinguished Name Format" jsonschema_description:"The template string used to generate created user's rdn format."`
+
+	RequiredAttributes []string `koanf:"required_attributes" yaml:"required_attributes,omitempty" toml:"required_attributes,omitempty" json:"required_attributes,omitempty" jsonschema:"title=Required Attributes" jsonschema_description:"The attributes required for new users."`
+
+	UserObjectClasses  []string `koanf:"user_object_classes" yaml:"user_object_classes,omitempty" toml:"user_object_classes,omitempty" json:"user_object_classes,omitempty" jsonschema:"title=Object Classes for Users" jsonschema_description:"The object classes assigned to created users, which replace the implementation defaults."`
+	GroupObjectClasses []string `koanf:"group_object_classes" yaml:"group_object_classes,omitempty" toml:"group_object_classes,omitempty" json:"group_object_classes,omitempty" jsonschema:"title=Object Classes for Groups" jsonschema_description:"The object classes assigned to created groups, which replace the implementation defaults."`
 }
 
 // AuthenticationBackendLDAPPooling represents the LDAP connection pooling configuration.
@@ -207,6 +235,7 @@ type AuthenticationBackendLDAPAttributes struct {
 	Mail              string `koanf:"mail" yaml:"mail,omitempty" toml:"mail,omitempty" json:"mail,omitempty" jsonschema:"title=Attribute: User Mail" jsonschema_description:"The directory server attribute which contains the mail address for all users and groups."`
 	MemberOf          string `koanf:"member_of" yaml:"member_of,omitempty" toml:"member_of,omitempty" json:"member_of,omitempty" jsonschema:"title=Attribute: Member Of" jsonschema_description:"The directory server attribute which contains the objects that an object is a member of."`
 	GroupName         string `koanf:"group_name" yaml:"group_name,omitempty" toml:"group_name,omitempty" json:"group_name,omitempty" jsonschema:"title=Attribute: Group Name" jsonschema_description:"The directory server attribute which contains the group name for all groups."`
+	GroupMember       string `koanf:"group_member" yaml:"group_member,omitempty" toml:"group_member,omitempty" json:"group_member,omitempty" jsonschema:"title=Attribute: Group Member" jsonschema_description:"The directory server attribute which contains the members of a group."`
 
 	Extra map[string]AuthenticationBackendLDAPAttributesAttribute `koanf:"extra" yaml:"extra,omitempty" toml:"extra,omitempty" json:"extra,omitempty" jsonschema:"title=Extra Attributes" jsonschema_description:"Configures the extra attributes available in expressions and other areas of Authelia."`
 }
@@ -286,6 +315,7 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationCustom = Authenti
 		DisplayName: ldapAttrDisplayName,
 		Mail:        ldapAttrMail,
 		GroupName:   ldapAttrCommonName,
+		GroupMember: ldapAttrGroupMember,
 	},
 	Timeout: time.Second * 20,
 	Pooling: AuthenticationBackendLDAPPooling{
@@ -298,9 +328,21 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationCustom = Authenti
 	},
 }
 
+// The default 'users_filter' for the LDAPImplementationActiveDirectory Implementation, which of the two applies
+// depends on whether a user who must change their password has any way to do so.
+//
+// Active Directory refuses a bind for such a user rather than reporting it in an attribute, so Authelia reads it
+// from the bind response and holds them at the password change form. That only works if the filter finds them,
+// which is why the clause excluding them is not part of the default. Disabling password change leaves them nothing
+// to be held for, so the filter which excludes them is the default in that case instead.
+const (
+	LDAPUsersFilterActiveDirectory                  = "(&(|({username_attribute}={input})({mail_attribute}={input}))(sAMAccountType=805306368)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(|(!(accountExpires=*))(accountExpires=0)(accountExpires>={date-time:microsoft-nt})))"
+	LDAPUsersFilterActiveDirectoryExcludeMustChange = "(&(|({username_attribute}={input})({mail_attribute}={input}))(sAMAccountType=805306368)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(!(pwdLastSet=0))(|(!(accountExpires=*))(accountExpires=0)(accountExpires>={date-time:microsoft-nt})))"
+)
+
 // DefaultLDAPAuthenticationBackendConfigurationImplementationActiveDirectory represents the default LDAP config for the LDAPImplementationActiveDirectory Implementation.
 var DefaultLDAPAuthenticationBackendConfigurationImplementationActiveDirectory = AuthenticationBackendLDAP{
-	UsersFilter:     "(&(|({username_attribute}={input})({mail_attribute}={input}))(sAMAccountType=805306368)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(!(pwdLastSet=0))(|(!(accountExpires=*))(accountExpires=0)(accountExpires>={date-time:microsoft-nt})))",
+	UsersFilter:     LDAPUsersFilterActiveDirectory,
 	GroupsFilter:    "(&(member={dn})(|(sAMAccountType=268435456)(sAMAccountType=536870912)))",
 	GroupSearchMode: ldapGroupSearchModeFilter,
 	Attributes: AuthenticationBackendLDAPAttributes{
@@ -319,10 +361,23 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationActiveDirectory =
 		Country:           "c",
 		MemberOf:          ldapAttrMemberOf,
 		GroupName:         ldapAttrCommonName,
+		GroupMember:       ldapAttrGroupMember,
 	},
 	Timeout: time.Second * 5,
 	TLS: &TLS{
 		MinimumVersion: TLSVersion{tls.VersionTLS12},
+	},
+	UserManagement: AuthenticationBackendLDAPUserManagement{
+		UserObjectClasses: []string{
+			"top",
+			"person",
+			"organizationalPerson",
+			"user",
+		},
+		GroupObjectClasses: []string{
+			"top",
+			"group",
+		},
 	},
 }
 
@@ -337,10 +392,24 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationRFC2307bis = Auth
 		Mail:        ldapAttrMail,
 		MemberOf:    ldapAttrMemberOf,
 		GroupName:   ldapAttrCommonName,
+		GivenName:   ldapAttrGivenName,
+		FamilyName:  ldapAttrSurname,
 	},
 	Timeout: time.Second * 5,
 	TLS: &TLS{
 		MinimumVersion: TLSVersion{tls.VersionTLS12},
+	},
+	UserManagement: AuthenticationBackendLDAPUserManagement{
+		UserObjectClasses: []string{
+			"top",
+			"person",
+			"organizationalPerson",
+			"inetOrgPerson",
+		},
+		GroupObjectClasses: []string{
+			"top",
+			"groupOfNames",
+		},
 	},
 }
 
@@ -357,6 +426,7 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationFreeIPA = Authent
 		Mail:        ldapAttrMail,
 		MemberOf:    ldapAttrMemberOf,
 		GroupName:   ldapAttrCommonName,
+		GroupMember: ldapAttrGroupMember,
 	},
 	Timeout: time.Second * 5,
 	TLS: &TLS{
@@ -377,6 +447,7 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationLLDAP = Authentic
 		Mail:        ldapAttrMail,
 		MemberOf:    ldapAttrMemberOf,
 		GroupName:   ldapAttrCommonName,
+		GroupMember: ldapAttrGroupMember,
 	},
 	Timeout: time.Second * 5,
 	TLS: &TLS{
@@ -395,6 +466,7 @@ var DefaultLDAPAuthenticationBackendConfigurationImplementationGLAuth = Authenti
 		Mail:        ldapAttrMail,
 		MemberOf:    ldapAttrMemberOf,
 		GroupName:   ldapAttrCommonName,
+		GroupMember: ldapAttrGroupMember,
 	},
 	Timeout: time.Second * 5,
 	TLS: &TLS{

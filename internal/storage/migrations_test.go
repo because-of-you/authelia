@@ -38,11 +38,6 @@ func TestWeChatMigrationVersionConflict(t *testing.T) {
 	require.NoError(t, validateMigrationVersions(entries))
 }
 
-const (
-	// This is the latest schema version for the purpose of tests.
-	LatestVersion = 31
-)
-
 func TestShouldObtainCorrectMigrations(t *testing.T) {
 	testCases := []struct {
 		name     string
@@ -73,7 +68,6 @@ func TestShouldObtainCorrectMigrations(t *testing.T) {
 				migrations []model.SchemaMigration
 			)
 
-			// UP.
 			migrations, err = loadMigrations(tc.provider, 0, ver)
 			require.NoError(t, err)
 
@@ -88,7 +82,6 @@ func TestShouldObtainCorrectMigrations(t *testing.T) {
 
 			assert.Len(t, migrations, ver-1)
 
-			// DOWN.
 			migrations, err = loadMigrations(providerSQLite, ver, 0)
 			require.NoError(t, err)
 
@@ -104,6 +97,32 @@ func TestShouldObtainCorrectMigrations(t *testing.T) {
 			assert.Len(t, migrations, ver-1)
 		})
 	}
+}
+
+func TestSchemaMigrateFromLegacyWeChat31(t *testing.T) {
+	provider := newTestSQLiteProviderWithEncryption(t)
+	ctx := context.Background()
+	require.NoError(t, provider.SchemaMigrate(ctx, true, 31))
+
+	// The previous fork recorded version 31 after creating the WeChat tables instead of session.
+	_, err := provider.db.ExecContext(ctx, "DROP TABLE session")
+	require.NoError(t, err)
+	legacyTables, err := migrationsFS.ReadFile("migrations/sqlite/V0038.WeChatAuthentication.up.sql")
+	require.NoError(t, err)
+	_, err = provider.db.ExecContext(ctx, string(legacyTables))
+	require.NoError(t, err)
+	_, err = provider.db.ExecContext(ctx, `
+		INSERT INTO wechat_users (id, username, enabled) VALUES (1, 'wechat_user', 1);
+		INSERT INTO wechat_identities (user_id, appid, openid) VALUES (1, 'test-app', 'test-user');`)
+	require.NoError(t, err)
+
+	require.NoError(t, provider.SchemaMigrate(ctx, true, SchemaLatest))
+	tables, err := provider.SchemaTables(ctx)
+	require.NoError(t, err)
+	require.Contains(t, tables, tableSession)
+	details, err := provider.LookupWeChatUser(ctx, "test-app", "test-user", "")
+	require.NoError(t, err)
+	require.Equal(t, "wechat_user", details.Username)
 }
 
 func TestSchemaMigrateUpShouldMigrateWithoutStartupCheck(t *testing.T) {
@@ -428,3 +447,55 @@ func TestMigrationsShouldNotBeDuplicatedSQLite(t *testing.T) {
 		previousDown = append(previousDown, migration.Version)
 	}
 }
+
+func TestSQLProviderMigrationV0037(t *testing.T) {
+	testCases := []struct {
+		name string
+		down int
+	}{
+		{"ShouldCreateTableAndNamedUniqueIndexOnUp", 0},
+		{"ShouldRemoveTableAndIndexOnDown", 36},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newTestSQLiteProviderWithEncryption(t)
+
+			ctx := context.Background()
+
+			require.NoError(t, provider.SchemaMigrate(ctx, true, 37))
+
+			var tables, indexes []string
+
+			require.NoError(t, provider.db.SelectContext(ctx, &tables, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_metadata';"))
+			assert.Equal(t, []string{"user_metadata"}, tables)
+
+			require.NoError(t, provider.db.SelectContext(ctx, &indexes, "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_metadata' AND name = 'user_metadata_username_key';"))
+			assert.Equal(t, []string{"user_metadata_username_key"}, indexes)
+
+			_, err := provider.db.ExecContext(ctx, "INSERT INTO user_metadata (username) VALUES ('john');")
+			require.NoError(t, err)
+
+			_, err = provider.db.ExecContext(ctx, "INSERT INTO user_metadata (username) VALUES ('john');")
+			assert.Error(t, err)
+
+			if tc.down == 0 {
+				return
+			}
+
+			require.NoError(t, provider.SchemaMigrate(ctx, false, tc.down))
+
+			tables, indexes = nil, nil
+
+			require.NoError(t, provider.db.SelectContext(ctx, &tables, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_metadata';"))
+			assert.Empty(t, tables)
+
+			require.NoError(t, provider.db.SelectContext(ctx, &indexes, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'user_metadata_username_key';"))
+			assert.Empty(t, indexes)
+		})
+	}
+}
+
+const (
+	LatestVersion = 38
+)

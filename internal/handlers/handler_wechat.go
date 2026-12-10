@@ -407,7 +407,7 @@ func (h *WeChatHandlers) Start(ctx *middlewares.AutheliaCtx) {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
-	userSession, err := provider.GetSession(ctx.RequestCtx)
+	userSession, err := provider.Get(ctx)
 	if err != nil {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
@@ -417,7 +417,7 @@ func (h *WeChatHandlers) Start(ctx *middlewares.AutheliaCtx) {
 			wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 			return
 		}
-		if err = provider.SaveSession(ctx.RequestCtx, userSession); err != nil {
+		if err = provider.Save(ctx, userSession); err != nil {
 			wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 			return
 		}
@@ -450,7 +450,7 @@ func (h *WeChatHandlers) Image(ctx *middlewares.AutheliaCtx) {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
-	userSession, err := provider.GetSession(ctx.RequestCtx)
+	userSession, err := provider.Get(ctx)
 	if err != nil || userSession.WeChatBrowserBinding == "" {
 		wechatError(ctx, fasthttp.StatusUnauthorized, "浏览器会话无效")
 		return
@@ -564,7 +564,7 @@ func (h *WeChatHandlers) Status(ctx *middlewares.AutheliaCtx) {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
-	userSession, err := provider.GetSession(ctx.RequestCtx)
+	userSession, err := provider.Get(ctx)
 	if err != nil || userSession.WeChatBrowserBinding == "" {
 		wechatError(ctx, fasthttp.StatusUnauthorized, "浏览器会话无效")
 		return
@@ -649,7 +649,7 @@ func (h *WeChatHandlers) Consume(ctx *middlewares.AutheliaCtx) {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
-	userSession, err := provider.GetSession(ctx.RequestCtx)
+	userSession, err := provider.Get(ctx)
 	if err != nil || userSession.WeChatBrowserBinding == "" {
 		wechatError(ctx, fasthttp.StatusUnauthorized, "浏览器会话无效")
 		return
@@ -697,27 +697,28 @@ func (h *WeChatHandlers) Consume(ctx *middlewares.AutheliaCtx) {
 			return
 		}
 	}
-	userSession = provider.NewDefaultUserSession()
-	if err = provider.SaveSession(ctx.RequestCtx, userSession); err != nil {
+	if err = provider.Destroy(ctx); err != nil {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
-	if err = provider.RegenerateSession(ctx.RequestCtx); err != nil {
+	if err = provider.Regenerate(ctx); err != nil {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
-	userSession.SetOneFactorWeChat(ctx.GetClock().Now(), details)
+	authenticated := provider.New(details.Username)
+	userSession = &authenticated
+	userSession.SetOneFactorWeChat(ctx.GetClock().Now())
 	userSession.WeChatAppID, userSession.WeChatOpenID = c.AppID, c.OpenID
 	if ctx.Configuration.AuthenticationBackend.RefreshInterval.Update() {
 		userSession.RefreshTTL = ctx.GetClock().Now().Add(ctx.Configuration.AuthenticationBackend.RefreshInterval.Value())
 	}
-	if err = provider.SaveSession(ctx.RequestCtx, userSession); err != nil {
+	if err = provider.Save(ctx, userSession); err != nil {
 		wechatError(ctx, fasthttp.StatusServiceUnavailable, "认证服务暂不可用")
 		return
 	}
 	doMarkAuthenticationAttempt(ctx, true, regulation.NewBan(regulation.BanTypeNone, details.Username, nil), regulation.AuthType1FA, nil)
 	if c.Flow != "" {
-		handleFlowResponse(ctx, &userSession, c.FlowID, c.Flow, c.Subflow, c.UserCode)
+		handleFlowResponse(ctx, userSession, details, c.FlowID, c.Flow, c.Subflow, c.UserCode)
 	} else {
 		Handle1FAResponse(ctx, c.TargetURL, c.RequestMethod, details.Username, details.Groups)
 	}

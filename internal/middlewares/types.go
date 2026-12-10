@@ -13,9 +13,12 @@ import (
 
 	"github.com/authelia/authelia/v4/internal/authentication"
 	"github.com/authelia/authelia/v4/internal/authorization"
+	"github.com/authelia/authelia/v4/internal/cache"
 	"github.com/authelia/authelia/v4/internal/clock"
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
+	"github.com/authelia/authelia/v4/internal/duo"
 	"github.com/authelia/authelia/v4/internal/expression"
+	"github.com/authelia/authelia/v4/internal/identity"
 	"github.com/authelia/authelia/v4/internal/metrics"
 	"github.com/authelia/authelia/v4/internal/notification"
 	"github.com/authelia/authelia/v4/internal/ntp"
@@ -37,15 +40,20 @@ type AutheliaCtx struct {
 	Providers     Providers
 	Configuration schema.Configuration
 
-	session *session.Session
+	session session.Strategy
+
+	sessions map[string]*session.UserSession
 }
 
 // Providers contain all provider provided to Authelia.
 type Providers struct {
 	Authorizer            *authorization.Authorizer
-	SessionProvider       *session.Provider
+	Cache                 cache.Provider
+	Session               session.Provider
+	SessionRepository     session.Repository
 	Regulator             *regulation.Regulator
 	OpenIDConnect         *oidc.OpenIDConnectProvider
+	ExternalIdentity      *identity.Providers
 	Metrics               metrics.Provider
 	NTP                   *ntp.Provider
 	UserProvider          authentication.UserProvider
@@ -55,7 +63,8 @@ type Providers struct {
 	TOTP                  totp.Provider
 	PasswordPolicy        PasswordPolicyProvider
 	UserAttributeResolver expression.UserAttributeResolver
-	MetaDataService       webauthn.MetaDataProvider
+	WebAuthnMetaData      webauthn.MetaDataProvider
+	Duo                   duo.Provider
 
 	GarbageCollector *GarbageCollector
 
@@ -137,8 +146,13 @@ type IdentityVerificationStartArgs struct {
 // IdentityVerificationFinishArgs represent the arguments used to customize the finishing phase
 // of the identity verification process.
 type IdentityVerificationFinishArgs struct {
-	// The action claim that should be in the token to consider the action legitimate.
+	// The action claim that should be in the token to consider the action legitimate. It is ignored when
+	// IsActionValidFunc is set.
 	ActionClaim string
+
+	// The function for checking the action claim in the token is valid for the current endpoint. When nil the action
+	// claim must equal ActionClaim.
+	IsActionValidFunc func(ctx *AutheliaCtx, action string) bool
 
 	// The function for checking the user in the token is valid for the current action.
 	IsTokenUserValidFunc func(ctx *AutheliaCtx, username string) bool
@@ -158,12 +172,14 @@ type OKResponse struct {
 // ErrorResponse model of an error response.
 type ErrorResponse struct {
 	Status  string `json:"status"`
+	Code    string `json:"code,omitempty"`
 	Message string `json:"message"`
 }
 
 // AuthenticationErrorResponse model of an error response.
 type AuthenticationErrorResponse struct {
 	Status         string `json:"status"`
+	Code           string `json:"code,omitempty"`
 	Message        string `json:"message"`
 	Authentication bool   `json:"authentication"`
 	Elevation      bool   `json:"elevation"`
@@ -174,4 +190,12 @@ type ElevatedForbiddenResponse struct {
 	Elevation    bool `json:"elevation"`
 	FirstFactor  bool `json:"first_factor"`
 	SecondFactor bool `json:"second_factor"`
+}
+
+// AdminElevatedForbiddenResponse is a response for the administrator session elevation.
+type AdminElevatedForbiddenResponse struct {
+	AdminElevation   bool `json:"admin_elevation"`
+	FirstFactor      bool `json:"first_factor"`
+	SecondFactor     bool `json:"second_factor"`
+	Reauthentication bool `json:"reauthentication"`
 }

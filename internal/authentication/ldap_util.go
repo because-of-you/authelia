@@ -7,9 +7,11 @@ package authentication
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
+	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
 
 	"github.com/authelia/authelia/v4/internal/configuration/schema"
@@ -162,6 +164,28 @@ func getLDAPResultCode(err error) int {
 	return -1
 }
 
+func ldapIsActiveDirectoryPasswordChangeRequired(err error) bool {
+	var e *ldap.Error
+
+	if !errors.As(err, &e) || e.ResultCode != ldap.LDAPResultInvalidCredentials {
+		return false
+	}
+
+	_, data, found := strings.Cut(e.Error(), ldapActiveDirectoryErrDataPrefix)
+	if !found {
+		return false
+	}
+
+	code, _, _ := strings.Cut(data, ",")
+
+	switch strings.TrimSpace(code) {
+	case ldapActiveDirectoryErrDataPasswordExpired, ldapActiveDirectoryErrDataPasswordMustChange:
+		return true
+	default:
+		return false
+	}
+}
+
 func getValueFromEntry(entry *ldap.Entry, attribute string) string {
 	if attribute == "" {
 		return ""
@@ -269,5 +293,98 @@ func fmtLDAPVersions(versions []int) string {
 		}
 
 		return strings.Join(parts[:n-1], ", ") + ", and " + parts[n-1]
+	}
+}
+
+func ldapGetReferral(err error) (referral string, ok bool) {
+	var e *ldap.Error
+
+	switch {
+	case errors.As(err, &e):
+		if e.ResultCode != ldap.LDAPResultReferral {
+			return "", false
+		}
+
+		if e.Packet == nil {
+			return "", false
+		}
+
+		if len(e.Packet.Children) < 2 {
+			return "", false
+		}
+
+		if e.Packet.Children[1].Tag != ber.TagObjectDescriptor {
+			return "", false
+		}
+
+		for i := 0; i < len(e.Packet.Children[1].Children); i++ {
+			if e.Packet.Children[1].Children[i].Tag != ber.TagBitString || len(e.Packet.Children[1].Children[i].Children) < 1 {
+				continue
+			}
+
+			referral, ok = e.Packet.Children[1].Children[i].Children[0].Value.(string)
+
+			if !ok {
+				continue
+			}
+
+			return referral, true
+		}
+
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func getFieldNames(s interface{}) []string {
+	v := reflect.ValueOf(s)
+	t := reflect.TypeOf(s)
+
+	if t.Kind() == reflect.Pointer {
+		v = v.Elem()
+		t = t.Elem()
+	}
+
+	var fields []string
+
+	for i := 0; i < t.NumField(); i++ {
+		fieldTag := t.Field(i).Tag.Get("koanf")
+		fieldValue := v.Field(i)
+
+		if fieldValue.Kind() == reflect.String && fieldValue.String() == "" {
+			continue
+		}
+
+		fields = append(fields, fieldTag)
+	}
+
+	return fields
+}
+
+func isLDAPNetworkError(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *ldap.Error:
+		return e.ResultCode == ldap.ErrorNetwork
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+
+		if len(errs) == 0 {
+			return false
+		}
+
+		for _, child := range errs {
+			if !isLDAPNetworkError(child) {
+				return false
+			}
+		}
+
+		return true
+	case interface{ Unwrap() error }:
+		return isLDAPNetworkError(e.Unwrap())
+	default:
+		return false
 	}
 }

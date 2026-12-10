@@ -71,3 +71,43 @@ func (p *WeChatStorageUserProvider) ChangePassword(_, _, _ string) error {
 	return ErrWeChatPasswordDisabled
 }
 func (p *WeChatStorageUserProvider) Close() error { return nil }
+
+// GetDetailsCached rechecks the directory so disabling an account takes effect immediately.
+func (p *WeChatStorageUserProvider) GetDetailsCached(username string) (*UserDetails, error) {
+	return p.GetDetails(username)
+}
+
+func (p *WeChatStorageUserProvider) GetDetailsExtendedCached(username string) (*UserDetailsExtended, error) {
+	return p.GetDetailsExtended(username)
+}
+
+func (p *WeChatStorageUserProvider) GetUser(username string) (*UserDetailsExtended, error) {
+	return p.GetDetailsExtended(username)
+}
+
+// Manage WeChat users in the WeChat directory rather than through the generic portal.
+func (p *WeChatStorageUserProvider) ListUsers() ([]UserDetailsExtended, error) {
+	return nil, ErrOperationFailed
+}
+func (p *WeChatStorageUserProvider) AddUser(*UserDetailsExtended) error { return ErrOperationFailed }
+func (p *WeChatStorageUserProvider) UpdateUserWithMask(string, *UserDetailsExtended, []string) error {
+	return ErrOperationFailed
+}
+func (p *WeChatStorageUserProvider) DeleteUser(string) error         { return ErrOperationFailed }
+func (p *WeChatStorageUserProvider) AddGroup(string) error           { return ErrOperationFailed }
+func (p *WeChatStorageUserProvider) DeleteGroup(string) error        { return ErrOperationFailed }
+func (p *WeChatStorageUserProvider) ListGroups() ([]string, error)   { return nil, ErrOperationFailed }
+func (p *WeChatStorageUserProvider) IsExtraAttribute(string) bool    { return false }
+func (p *WeChatStorageUserProvider) GetRequiredAttributes() []string { return nil }
+func (p *WeChatStorageUserProvider) GetSupportedAttributes() map[string]UserManagementAttributeMetadata {
+	return nil
+}
+func (p *WeChatStorageUserProvider) ValidateUserData(*UserDetailsExtended) error {
+	return ErrOperationFailed
+}
+func (p *WeChatStorageUserProvider) ValidatePartialUpdate(*UserDetailsExtended, []string) error {
+	return ErrOperationFailed
+}
+func (p *WeChatStorageUserProvider) ClearExtraAttribute(string, string) error {
+	return ErrOperationFailed
+}
