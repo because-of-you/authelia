@@ -13,6 +13,9 @@ import (
 // ErrWeChatPasswordDisabled indicates WeChat-only accounts cannot use passwords.
 var ErrWeChatPasswordDisabled = errors.New("password authentication is disabled for the WeChat directory")
 
+// ServiceTokenPrefix distinguishes WeChat service tokens from OAuth access tokens.
+const ServiceTokenPrefix = "wxat_"
+
 // WeChatDirectory is the subset of configured storage required by the user provider.
 type WeChatDirectory interface {
 	LookupWeChatUser(ctx context.Context, appID, openID, username string) (*UserDetails, error)
@@ -53,6 +56,19 @@ func (p *WeChatStorageUserProvider) GetDetails(username string) (*UserDetails, e
 		return nil, ErrUserNotFound
 	}
 	return p.lookup("", "", username)
+}
+
+// LookupServiceToken validates a machine identity through the remote directory on every request.
+func (p *WeChatStorageUserProvider) LookupServiceToken(ctx context.Context, token string) (*UserDetails, error) {
+	directory, ok := p.directory.(interface {
+		LookupServiceToken(context.Context, string) (*UserDetails, error)
+	})
+	if !ok {
+		return nil, ErrUserNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return directory.LookupServiceToken(ctx, token)
 }
 
 func (p *WeChatStorageUserProvider) GetDetailsExtended(username string) (*UserDetailsExtended, error) {

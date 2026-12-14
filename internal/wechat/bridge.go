@@ -134,6 +134,28 @@ func (b *Bridge) Session(ctx context.Context, token string) (result BridgeIdenti
 	return
 }
 
+// LookupServiceToken resolves an independent machine identity and its assigned group.
+func (b *Bridge) LookupServiceToken(ctx context.Context, token string) (*authentication.UserDetails, error) {
+	var result struct {
+		ID        uint64    `json:"id"`
+		Group     string    `json:"group"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := b.request(ctx, "/service-tokens/lookup", map[string]string{"access_token": token}, &result); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, authentication.ErrUserNotFound
+		}
+		return nil, err
+	}
+	if result.ID == 0 || strings.TrimSpace(result.Group) != result.Group || result.Group == "" || !result.ExpiresAt.After(time.Now()) {
+		return nil, authentication.ErrUserNotFound
+	}
+	return &authentication.UserDetails{
+		Username: fmt.Sprintf("service-token-%d", result.ID),
+		Groups:   []string{result.Group},
+	}, nil
+}
+
 func (b *Bridge) LookupWeChatUser(ctx context.Context, appID, openID, username string) (*authentication.UserDetails, error) {
 	var result BridgeIdentity
 	if err := b.request(ctx, "/users/lookup", map[string]string{"appid": appID, "openid": openID, "username": username}, &result); err != nil {

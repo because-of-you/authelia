@@ -287,7 +287,11 @@ func (s *HeaderAuthnStrategy) Get(ctx AuthzContext, _ session.AuthzManager, obje
 	case model.AuthorizationSchemeBasic:
 		details, level, err = handleGetBasic(ctx, s.delay, authn, object, s.headerAuthorize, s.basic, s.extended)
 	case model.AuthorizationSchemeBearer:
-		details, clientID, ccs, level, err = handleVerifyGETAuthorizationBearer(ctx, authn, object, s.extended)
+		if s.authn == AuthnTypeAuthorization && strings.HasPrefix(authz.Value(), authentication.ServiceTokenPrefix) {
+			details, level, err = handleServiceToken(ctx, authn)
+		} else {
+			details, clientID, ccs, level, err = handleVerifyGETAuthorizationBearer(ctx, authn, object, s.extended)
+		}
 	default:
 		ctx.GetLogger().
 			WithFields(map[string]any{"scheme": authn.Header.Authorization.SchemeRaw(), "header": string(s.headerAuthorize)}).
@@ -573,6 +577,20 @@ func handleAuthnCookieValidate(ctx AuthzContext, userSession *session.UserSessio
 	}
 
 	return false
+}
+
+func handleServiceToken(ctx AuthzContext, authn *Authn) (*authentication.UserDetailsExtended, authentication.Level, error) {
+	authn.Header.Error = &oauthelia2.RFC6749Error{ErrorField: "invalid_token"}
+	provider, ok := ctx.GetUserProvider().(*authentication.WeChatStorageUserProvider)
+	if !ok {
+		return nil, authentication.NotAuthenticated, authentication.ErrUserNotFound
+	}
+	details, err := provider.LookupServiceToken(ctx, authn.Header.Authorization.Value())
+	if err != nil {
+		return nil, authentication.NotAuthenticated, err
+	}
+	authn.Header.Error = nil
+	return &authentication.UserDetailsExtended{UserDetails: details}, authentication.OneFactor, nil
 }
 
 func handleVerifyGETAuthorizationBearer(ctx AuthzContext, authn *Authn, object *authorization.Object, extended bool) (details *authentication.UserDetailsExtended, clientID string, ccs bool, level authentication.Level, err error) {
